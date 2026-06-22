@@ -56,10 +56,10 @@ _STEP_ICON = {
 
 @dataclass
 class StepRecord:
-    step_num: int
     kind: str       # "action" | "observation" | "message" | "error"
     label: str      # tool name or role
     content: str    # text to display (may be multi-line)
+    step_num: int = 0  # set by StatusBoard.append_step, sequential in filtered log
 
 
 @dataclass
@@ -93,19 +93,23 @@ class StatusBoard:
                 setattr(row, k, v)
 
     def bump_step(self, task_id: str) -> None:
+        """Increment the raw event counter shown in the overview."""
         with self._lock:
             row = self.rows.get(task_id)
             if row:
                 row.steps += 1
 
-    def record_step(self, task_id: str, record: StepRecord) -> None:
+    def append_step(self, task_id: str, record: StepRecord) -> None:
+        """Log one meaningful step to the detail view (does not touch row.steps)."""
         with self._lock:
-            row = self.rows.get(task_id)
-            if row:
-                row.steps += 1
             log = self._step_log.get(task_id)
             if log is not None:
+                record.step_num = len(log) + 1
                 log.append(record)
+
+    # Keep old name for callers that haven't been updated yet
+    def record_step(self, task_id: str, record: StepRecord) -> None:
+        self.append_step(task_id, record)
 
     def get_steps(self, task_id: str) -> list[StepRecord]:
         with self._lock:
@@ -147,8 +151,14 @@ def live(board: StatusBoard) -> Live:
 
 # ── Step extraction helper (used by subagent.py) ──────────────────────────────
 
-def extract_step_record(event, step_num: int) -> StepRecord:
-    """Turn an OpenHands event into a StepRecord for display."""
+def extract_step_record(event) -> StepRecord | None:
+    """Turn an OpenHands event into a StepRecord, or None if not worth showing.
+
+    Only ActionEvent (tool calls), ObservationEvent (tool results), and
+    assistant-role MessageEvent (prose the model wrote without calling a tool)
+    are recorded. Everything else — user/system messages, state updates, token
+    events, streaming deltas — is discarded.
+    """
     try:
         from openhands.sdk.event import ActionEvent, MessageEvent, ObservationBaseEvent  # type: ignore
 
@@ -159,23 +169,24 @@ def extract_step_record(event, step_num: int) -> StepRecord:
             )
             parts: list[str] = []
             if thought:
-                parts.append(thought[:400])
+                parts.append(thought[:500])
             if event.action:
                 try:
                     raw = event.action.model_dump(exclude_none=True, exclude_unset=True)
-                    # Drop internal plumbing fields
                     for key in ("tool_call_id", "source", "id"):
                         raw.pop(key, None)
                     if raw:
-                        parts.append(json.dumps(raw, indent=2)[:600])
+                        parts.append(json.dumps(raw, indent=2)[:800])
                 except Exception:
                     pass
             elif event.summary:
                 parts.append(event.summary)
-            return StepRecord(step_num, "action", tool, "\n".join(parts))
+            return StepRecord("action", tool, "\n".join(parts))
 
         if isinstance(event, ObservationBaseEvent):
             tool = event.tool_name or "tool"
+            if hasattr(event, "error"):
+                return StepRecord("error", tool, str(event.error)[:400])
             if hasattr(event, "observation"):
                 try:
                     texts = [
@@ -186,28 +197,27 @@ def extract_step_record(event, step_num: int) -> StepRecord:
                     content = " ".join(texts)[:400]
                 except Exception:
                     content = ""
-            elif hasattr(event, "error"):
-                content = str(event.error)[:400]
-            else:
-                content = ""
-            kind = "error" if hasattr(event, "error") else "observation"
-            return StepRecord(step_num, kind, tool, content)
+                return StepRecord("observation", tool, content)
+            return None
 
         if isinstance(event, MessageEvent):
-            role = getattr(event.llm_message, "role", "message")
+            role = getattr(event.llm_message, "role", "")
             if role != "assistant":
-                return StepRecord(step_num, "message", role, "")
+                return None  # skip user/system messages (task prompt, diff, etc.)
             texts = [
                 c.text
                 for c in (event.llm_message.content or [])
                 if hasattr(c, "text") and c.text
             ]
-            return StepRecord(step_num, "message", "assistant", " ".join(texts)[:400])
+            content = " ".join(texts)[:500]
+            if not content.strip():
+                return None  # skip empty assistant messages
+            return StepRecord("message", "thinking", content)
 
     except Exception:
         pass
 
-    return StepRecord(step_num, "message", "step", "")
+    return None  # unknown event type — skip
 
 
 # ── Overview widget ────────────────────────────────────────────────────────────

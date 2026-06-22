@@ -218,8 +218,11 @@ def _execute_review(
                 return res, attempt + 1
         return res, total
 
-    def _on_step(event, step_num: int, tid: str) -> None:
-        board.record_step(tid, extract_step_record(event, step_num))
+    def _on_step(event, _step_num: int, tid: str) -> None:
+        board.bump_step(tid)
+        rec = extract_step_record(event)
+        if rec is not None:
+            board.append_step(tid, rec)
 
     def work(tid: str, dim: Dimension, chunk: Chunk) -> tuple[str, list[Finding], str | None]:
         def run_one(attempt: int):
