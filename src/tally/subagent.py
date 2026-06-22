@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import json
 import re
-import threading
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -83,49 +82,28 @@ class _ReportExecutor(ToolExecutor):
 
 
 class ReportTool(ToolDefinition):
-    """The subagent's report-back channel. Bound to a sink via a closure factory."""
+    """The subagent's report-back channel. One instance per subagent, bound to its sink."""
 
     @classmethod
     def create(cls, conv_state=None, **params) -> Sequence["ReportTool"]:  # pragma: no cover
-        # Real instances are built by `_report_factory`; this satisfies the ABC.
-        return [
-            cls(
-                name="report",
-                description=_REPORT_DESC,
-                action_type=ReportAction,
-                observation_type=ReportObservation,
-                executor=_ReportExecutor([]),
-            )
-        ]
+        raise NotImplementedError("Use _make_report_tool(sink) to create bound instances.")
 
 
-_name_lock = threading.Lock()
-_report_name: str | None = None
+_REPORT_TOOL_NAME = "report"
 
 
 def report_tool_name() -> str:
-    """The tool name the LLM actually sees (the SDK derives it from the Action)."""
-    global _report_name
-    with _name_lock:
-        if _report_name is None:
-            tool = ReportTool.create()[0]
-            _report_name = tool.name
-        return _report_name
+    return _REPORT_TOOL_NAME
 
 
-def _report_factory(sink: _Sink):
-    def factory(conv_state=None, **params) -> Sequence[ReportTool]:
-        return [
-            ReportTool(
-                name="report",
-                description=_REPORT_DESC,
-                action_type=ReportAction,
-                observation_type=ReportObservation,
-                executor=_ReportExecutor(sink),
-            )
-        ]
-
-    return factory
+def _make_report_tool(sink: _Sink) -> ReportTool:
+    return ReportTool(
+        name=_REPORT_TOOL_NAME,
+        description=_REPORT_DESC,
+        action_type=ReportAction,
+        observation_type=ReportObservation,
+        executor=_ReportExecutor(sink),
+    )
 
 
 _JSON_FENCE = re.compile(r"```(?:json)?\s*(\[.*?\]|\{.*?\})\s*```", re.DOTALL)
@@ -216,7 +194,7 @@ def run_subagent(
     sink = _Sink()
     uid = uuid.uuid4().hex[:8]
     reg_name = f"tally_report_{uid}"
-    register_tool(reg_name, _report_factory(sink))
+    register_tool(reg_name, _make_report_tool(sink))  # instance, not a callable factory
 
     tools = [Tool(name=reg_name)]
     if use_terminal:
