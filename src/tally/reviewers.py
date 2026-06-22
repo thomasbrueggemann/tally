@@ -85,6 +85,50 @@ INTEGRATION = Dimension(
     focus="Whether changes across multiple files are mutually consistent.",
 )
 
+# Sentinel used when --combined collapses all dimensions into one subagent per chunk.
+# The actual task message is built at runtime from the active dimension list.
+COMBINED = Dimension(
+    key="combined",
+    title="Full review",
+    focus="",  # unused — task message is built by build_combined_task_message()
+)
+
+
+def build_combined_task_message(dimensions: list[Dimension], annotated_diff: str, report_tool: str) -> str:
+    """Task message for --combined mode: one subagent covers all active dimensions.
+
+    Each finding must include a ``category`` field so tally can attribute it to
+    the right dimension in the GitHub review summary.
+    """
+    categories = "\n".join(f"  {d.key}: {d.focus}" for d in dimensions)
+    valid_keys = " | ".join(d.key for d in dimensions)
+    return f"""\
+Review this diff for ALL of the following categories. For each finding, set the
+"category" field to the matching category ID.
+
+Categories:
+{categories}
+
+The diff below shows one or more changed files. Each line is prefixed with a
+flag and its line number in the NEW file:
+  `+<n>` = added line   ` <n>` = unchanged context   `-` = removed line
+
+For every issue you find, record one finding with:
+  - path: the file path (shown in the `### path` header above each file)
+  - line: the exact NEW-file line number shown at the start of the line
+  - severity: one of critical | high | medium | low | nit
+  - category: one of {valid_keys}
+  - title: a 3-8 word summary
+  - body: 1-3 sentences explaining the problem and the fix
+
+Only comment on lines that appear in the diff. Call the `{report_tool}` tool
+exactly once with all findings (an empty list if none), then call `finish`.
+Do not write any prose or explanation outside the tool call. Do not edit files.
+
+=== DIFF ===
+{annotated_diff}
+"""
+
 
 def build_task_message(dimension: Dimension, annotated_diff: str, report_tool: str) -> str:
     """The per-subagent user message: focus + reporting contract + the diff."""

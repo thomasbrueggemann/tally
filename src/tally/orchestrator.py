@@ -18,7 +18,7 @@ from .diff import FileDiff, is_code_file
 from .findings import Finding, validate_and_dedupe
 from .llmconfig import LLMConfig
 from .manifest import build_change_manifest, has_cross_file_signal, render_manifest
-from .reviewers import DIMENSIONS, INTEGRATION, Dimension, build_integration_message
+from .reviewers import COMBINED, DIMENSIONS, INTEGRATION, Dimension, build_combined_task_message, build_integration_message
 from .subagent import run_subagent
 from .ui import StatusBoard, TallyApp, console, extract_step_record, live
 
@@ -99,6 +99,10 @@ class ReviewConfig:
     # Review prose/lock files too (off by default; they're low-value for the
     # code-bug dimensions and burn local-model calls).
     review_docs: bool = False
+    # Fold all dimensions into one subagent per chunk instead of one per
+    # (dimension × chunk). Fewer LLM calls; each finding gets a "category" tag
+    # from the model rather than being separated by the fan-out.
+    combined: bool = False
 
 
 @dataclass
@@ -158,11 +162,18 @@ def _setup_review(
         return [], None, None, {}
 
     jobs: list[tuple[str, Dimension, Chunk]] = []
-    for dim in cfg.dimensions:
+    if cfg.combined:
+        # One subagent per chunk covers all active dimensions in a single pass.
         for i, chunk in enumerate(chunks):
-            tid = _task_id(dim.key, i)
-            jobs.append((tid, dim, chunk))
-            board.add(tid, dim.title, chunk.scope)
+            tid = _task_id(COMBINED.key, i)
+            jobs.append((tid, COMBINED, chunk))
+            board.add(tid, COMBINED.title, chunk.scope)
+    else:
+        for dim in cfg.dimensions:
+            for i, chunk in enumerate(chunks):
+                tid = _task_id(dim.key, i)
+                jobs.append((tid, dim, chunk))
+                board.add(tid, dim.title, chunk.scope)
 
     manifest = build_change_manifest(file_diffs)
     integration_tid: str | None = None
@@ -225,6 +236,12 @@ def _execute_review(
             board.append_step(tid, rec)
 
     def work(tid: str, dim: Dimension, chunk: Chunk) -> tuple[str, list[Finding], str | None]:
+        # In combined mode the task message covers all active dimensions at once
+        # and asks the model to tag each finding with a "category" field.
+        task_msg = None
+        if dim.key == COMBINED.key:
+            task_msg = lambda rt, _a=chunk.annotated: build_combined_task_message(cfg.dimensions, _a, rt)
+
         def run_one(attempt: int):
             return run_subagent(
                 dimension=dim,
@@ -235,6 +252,7 @@ def _execute_review(
                 use_terminal=cfg.use_terminal,
                 max_iterations=cfg.max_iterations,
                 temperature=_retry_temperature(cfg.llm.temperature, attempt) if attempt else None,
+                task_message=task_msg,
                 on_step=lambda e, n, _tid=tid: _on_step(e, n, _tid),
             )
         res, attempts = _run_with_retries(tid, run_one)

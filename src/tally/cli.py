@@ -54,6 +54,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument("--max-comments", type=int, default=50, help="Cap on inline comments posted (default 50)")
     p.add_argument("--min-severity", choices=SEVERITIES, help="Drop findings weaker than this (e.g. 'medium' to cut nits)")
     p.add_argument("--no-integration", action="store_true", help="Skip the cross-file integration pass (checks that changes across files fit together)")
+    p.add_argument("--combined", action="store_true", help="Fold all dimensions into one subagent per file chunk (fewer LLM calls; each finding is tagged with a category by the model)")
     p.add_argument("--no-native-tools", action="store_true", help="Use prompt-based tool calling (for models without native tool support)")
     p.add_argument("--no-clone", action="store_true", help="Do not clone the branch; review from the diff only")
     p.add_argument("--explore", action="store_true", help="Give subagents a terminal to read the cloned code (off by default; can make small models wander)")
@@ -185,11 +186,13 @@ def main(argv: list[str] | None = None) -> int:
         integration=not args.no_integration,
         retries=args.retries,
         review_docs=args.include_docs,
+        combined=args.combined,
     )
 
+    mode = "combined" if cfg.combined else f"{len(dimensions)} dimensions"
     console.print(
         f"[bold]Reviewing[/] with [cyan]{llm.normalized_model()}[/] at "
-        f"[cyan]{llm.base_url}[/] · {len(dimensions)} dimensions"
+        f"[cyan]{llm.base_url}[/] · {mode}"
         f"{' + integration' if cfg.integration else ''} · "
         f"{'explore on' if cfg.use_terminal else 'diff-only'}\n"
     )

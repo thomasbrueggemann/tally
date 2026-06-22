@@ -74,9 +74,13 @@ def coerce_findings(dimension: str, raw: list[dict], default_path: str | None) -
         side = str(item.get("side", Side.RIGHT.value)).upper()
         if side not in (Side.RIGHT.value, Side.LEFT.value):
             side = Side.RIGHT.value
+        # In combined mode the model tags each finding with a "category" field.
+        # Prefer that over the subagent's dimension key so the GitHub summary
+        # groups findings correctly even when they all came from one agent.
+        dim_label = str(item.get("category") or item.get("type") or dimension).strip() or dimension
         findings.append(
             Finding(
-                dimension=dimension,
+                dimension=dim_label,
                 path=str(path),
                 line=line_i,
                 body=str(body),
