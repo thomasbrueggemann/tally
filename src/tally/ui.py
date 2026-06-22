@@ -44,21 +44,16 @@ _STATE_LABEL = {
 }
 _DONE_STATES = {"done", "empty", "noreport", "failed"}
 
-_STEP_ICON = {
-    "action": ("▶", "bold cyan"),
-    "observation": ("◀", "dim"),
-    "message": ("✱", "dim"),
-    "error": ("✗", "bold red"),
-}
 
 
 # ── Data structures ────────────────────────────────────────────────────────────
 
 @dataclass
 class StepRecord:
-    kind: str       # "action" | "observation" | "message" | "error"
-    label: str      # tool name or role
-    content: str    # text to display (may be multi-line)
+    kind: str        # "action" | "observation" | "message" | "error"
+    label: str       # tool name or role
+    content: str     # thought text (action) or result text (observation/message)
+    detail: str = "" # raw action JSON for "action" kind; empty otherwise
     step_num: int = 0  # set by StatusBoard.append_step, sequential in filtered log
 
 
@@ -167,21 +162,17 @@ def extract_step_record(event) -> StepRecord | None:
             thought = " ".join(
                 t.text for t in (event.thought or []) if hasattr(t, "text") and t.text
             )
-            parts: list[str] = []
-            if thought:
-                parts.append(thought[:500])
+            detail = ""
             if event.action:
                 try:
                     raw = event.action.model_dump(exclude_none=True, exclude_unset=True)
                     for key in ("tool_call_id", "source", "id"):
                         raw.pop(key, None)
                     if raw:
-                        parts.append(json.dumps(raw, indent=2)[:800])
+                        detail = json.dumps(raw, indent=2)
                 except Exception:
                     pass
-            elif event.summary:
-                parts.append(event.summary)
-            return StepRecord("action", tool, "\n".join(parts))
+            return StepRecord("action", tool, thought[:600], detail=detail)
 
         if isinstance(event, ObservationBaseEvent):
             tool = event.tool_name or "tool"
@@ -401,21 +392,7 @@ class DetailScreen(Screen):
             self.sub_title = f"{icon} {row.state}  ·  step {row.steps}"
 
     def _flush_header(self) -> None:
-        log: RichLog = self.query_one("#steplog")  # type: ignore
-        row = self._task_row()
-        if row is None:
-            return
-        icon, _, style_name = _STATE_LABEL.get(row.state, ("·", row.state, "dim"))
-        log.write(
-            Text.assemble(
-                (row.dimension, "bold cyan"),
-                "  ·  ",
-                (row.scope, "white"),
-                "   ",
-                (f"{icon} {row.state}", style_name),
-            )
-        )
-        log.write(Text("─" * 60, style="dim"))
+        pass  # Textual Header widget shows title/subtitle; no extra header needed
 
     def _flush_steps(self) -> None:
         steps = self._board.get_steps(self._task_id)
@@ -433,41 +410,77 @@ class DetailScreen(Screen):
 
 
 def _write_step(log: RichLog, step: StepRecord) -> None:
-    """Append one step to a RichLog in Claude-Code-CLI style."""
-    log.write(Text(""))
+    """Render one agent turn in Claude Code CLI style."""
+    if step.kind == "action":
+        if step.content.strip():
+            _write_thought(log, step.content)
+        summary, detail_lines = _format_tool_call(step.label, step.detail)
+        log.write(Text.assemble(("  ⌐ ", "bold white"), (summary, "white")))
+        for line in detail_lines:
+            log.write(Text(f"      {line}", style="dim"))
 
-    # Step header line
-    log.write(
-        Text.assemble(
-            (f"── Step {step.step_num} ", "bold dim"),
-            ("─" * 40, "dim"),
-        )
-    )
+    elif step.kind == "observation":
+        text = step.content.strip()
+        if text:
+            log.write(Text.assemble(("  ✓ ", "bold green"), (text, "dim")))
 
-    icon, icon_style = _STEP_ICON.get(step.kind, ("·", "dim"))
-    label_style = "bold" if step.kind in ("action",) else "dim"
+    elif step.kind == "message":
+        if step.content.strip():
+            _write_thought(log, step.content)
 
-    # Icon + label
-    log.write(
-        Text.assemble(
-            (f" {icon} ", icon_style),
-            (step.label, label_style),
-        )
-    )
+    elif step.kind == "error":
+        log.write(Text.assemble(("  ✗ ", "bold red"), (step.content[:300], "red")))
 
-    # Content lines
-    if step.content.strip():
-        for i, line in enumerate(step.content.splitlines()):
-            if i >= 30:  # cap display length
-                log.write(Text("   … (truncated)", style="dim"))
-                break
-            prefix = "   "
-            if step.kind == "action" and line.startswith(("{", "[")):
-                log.write(Text(prefix + line, style="cyan"))
-            elif step.kind == "observation":
-                log.write(Text(prefix + line, style="dim"))
-            else:
-                log.write(Text(prefix + line))
+    log.write(Text(""))  # blank line between turns
+
+
+def _write_thought(log: RichLog, text: str) -> None:
+    """Write agent reasoning as a ● bullet with indented continuation lines."""
+    lines = text.strip().splitlines()
+    if not lines:
+        return
+    log.write(Text.assemble(("● ", "bold white"), (lines[0][:200], "white")))
+    for line in lines[1:25]:
+        if line.strip():
+            log.write(Text(f"  {line[:200]}", style="white"))
+    if len(lines) > 25:
+        log.write(Text(f"  … (+{len(lines) - 25} lines)", style="dim"))
+
+
+def _format_tool_call(label: str, detail: str) -> tuple[str, list[str]]:
+    """Return (summary_header, detail_lines) for a tool call display."""
+    if not detail.strip() or label in ("finish",):
+        return f"{label}()", []
+    try:
+        data = json.loads(detail)
+
+        if label == "report" and "findings" in data:
+            findings = data["findings"] or []
+            if isinstance(findings, dict):
+                findings = [findings]
+            n = len(findings)
+            if n == 0:
+                return "report(no findings)", []
+            noun = "finding" if n == 1 else "findings"
+            lines: list[str] = []
+            for f in findings[:8]:
+                path = f.get("path", "?")
+                line_no = f.get("line", "?")
+                sev = f.get("severity", "")
+                title = (f.get("title") or f.get("body", ""))[:60]
+                sev_tag = f"[{sev}]  " if sev else ""
+                lines.append(f"{path}:{line_no}  {sev_tag}{title}")
+            if n > 8:
+                lines.append(f"… +{n - 8} more")
+            return f"report({n} {noun})", lines
+
+        # Generic: show first few keys inline
+        keys = [k for k in data if data[k] not in (None, [], {})][:3]
+        args = ", ".join(f"{k}: {json.dumps(data[k])[:40]}" for k in keys)
+        return f"{label}({args})" if args else f"{label}()", []
+
+    except Exception:
+        return f"{label}(…)", []
 
 
 # ── Main app ───────────────────────────────────────────────────────────────────
