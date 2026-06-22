@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 
 from . import github
-from .diff import FileDiff
+from .diff import FileDiff, is_code_file
 from .findings import Finding, validate_and_dedupe
 from .llmconfig import LLMConfig
 from .manifest import build_change_manifest, has_cross_file_signal, render_manifest
@@ -33,13 +33,18 @@ class Chunk:
         return self.files[0].path if len(self.files) == 1 else None
 
 
-def build_chunks(file_diffs: list[FileDiff], char_budget: int = 9000) -> list[Chunk]:
+def build_chunks(file_diffs: list[FileDiff], char_budget: int = 9000, skip_docs: bool = True) -> list[Chunk]:
     """Group reviewable files so each subagent sees a small, bounded diff.
 
     Large files become their own chunk; small files are batched together up to
-    ``char_budget`` so we don't spawn a subagent per trivial change.
+    ``char_budget`` so we don't spawn a subagent per trivial change. With
+    ``skip_docs`` (the default), prose/lock files are dropped — the code-bug
+    dimensions have nothing to do there and reviewing them only starves the
+    local model with low-value calls.
     """
     reviewable = [fd for fd in file_diffs if fd.is_reviewable]
+    if skip_docs:
+        reviewable = [fd for fd in reviewable if is_code_file(fd.path)]
     chunks: list[Chunk] = []
     cur: list[FileDiff] = []
     cur_text: list[str] = []
@@ -85,6 +90,14 @@ class ReviewConfig:
     # (renamed/removed symbols still used, signature changes callers missed). It
     # shares the same concurrency cap, so it's queued like any other subagent.
     integration: bool = True
+    # Extra attempts for a subagent that produced no usable answer (dropped the
+    # protocol, or a transient error) — each retry is a fresh context at a higher
+    # temperature. Successful subagents never retry, so load only grows where a
+    # real file got no review.
+    retries: int = 1
+    # Review prose/lock files too (off by default; they're low-value for the
+    # code-bug dimensions and burn local-model calls).
+    review_docs: bool = False
 
 
 @dataclass
@@ -115,10 +128,35 @@ def _short_error(err: str) -> str:
     return err.strip().splitlines()[-1][:60]
 
 
+def _needs_retry(res) -> bool:
+    """A subagent is worth retrying only when it yielded no usable answer: an
+    error, or it never reported and nothing was salvaged. A clean (reported,
+    empty) or a found/recovered result is terminal and never retried."""
+    return res.error is not None or (not res.reported and not res.findings)
+
+
+def _retry_temperature(base: float, attempt: int) -> float:
+    """Warm the sampler on each retry so a fresh attempt can actually differ.
+
+    ``attempt`` is 1 for the first retry, 2 for the second, … Capped so the
+    review doesn't drift far from the deterministic baseline.
+    """
+    return round(min(0.6, max(base, 0.0) + 0.3 * attempt), 2)
+
+
 def run_review(info: github.PRInfo, file_diffs: list[FileDiff], cfg: ReviewConfig, workspace: str) -> ReviewOutcome:
-    chunks = build_chunks(file_diffs)
+    chunks = build_chunks(file_diffs, skip_docs=not cfg.review_docs)
     if not chunks:
-        console.print("[yellow]No reviewable changes in this PR (binary/removed only).[/]")
+        skipped_docs = [
+            fd for fd in file_diffs if fd.is_reviewable and not is_code_file(fd.path)
+        ]
+        if skipped_docs and not cfg.review_docs:
+            console.print(
+                f"[yellow]No code changes to review — skipped {len(skipped_docs)} "
+                "doc/lock file(s). Pass [bold]--include-docs[/] to review them.[/]"
+            )
+        else:
+            console.print("[yellow]No reviewable changes in this PR (binary/removed only).[/]")
         return ReviewOutcome([], [], 0, 0, [])
 
     board = StatusBoard()
@@ -142,49 +180,74 @@ def run_review(info: github.PRInfo, file_diffs: list[FileDiff], cfg: ReviewConfi
     errors: list[str] = []
     file_map = {fd.path: fd for fd in file_diffs}
 
-    def _record(tid: str, res) -> None:
+    def _record(tid: str, res, attempts: int) -> None:
+        tries = f" · {attempts} tries" if attempts > 1 else ""
         if res.error:
-            board.update(tid, state="failed", findings=len(res.findings), note=_short_error(res.error))
+            board.update(tid, state="failed", findings=len(res.findings), note=_short_error(res.error) + tries)
         elif res.findings:
             note = "recovered from prose" if res.recovered else ""
+            if attempts > 1:
+                note = f"{note}{tries}" if note else f"ok on try {attempts}"
             board.update(tid, state="done", findings=len(res.findings), steps=res.steps, note=note)
         elif res.reported:
-            board.update(tid, state="empty", findings=0, steps=res.steps)
+            board.update(tid, state="empty", findings=0, steps=res.steps,
+                         note=(f"clean on try {attempts}" if attempts > 1 else ""))
         else:
             # Finished without ever calling the tool and nothing salvageable.
-            board.update(tid, state="noreport", findings=0, steps=res.steps,
-                         note="model didn't call the tool")
+            note = f"no report after {attempts} tries" if attempts > 1 else "model didn't call the tool"
+            board.update(tid, state="noreport", findings=0, steps=res.steps, note=note)
+
+    def _run_with_retries(tid: str, run_one) -> tuple[object, int]:
+        """Call ``run_one(attempt)`` until it yields a usable answer, up to
+        ``cfg.retries`` extra times. Each retry runs in a fresh context (a new
+        ``run_subagent`` call) at a warmer temperature."""
+        total = 1 + max(0, cfg.retries)
+        res = None
+        for attempt in range(total):
+            board.update(tid, state="running",
+                         note=(f"retrying ({attempt}/{total - 1})…" if attempt else ""))
+            res = run_one(attempt)
+            if not _needs_retry(res):
+                return res, attempt + 1
+        return res, total
 
     def work(tid: str, dim: Dimension, chunk: Chunk) -> tuple[str, list[Finding], str | None]:
-        board.update(tid, state="running")
-        res = run_subagent(
-            dimension=dim,
-            annotated_diff=chunk.annotated,
-            default_path=chunk.default_path,
-            llm_config=cfg.llm,
-            workspace=workspace,
-            use_terminal=cfg.use_terminal,
-            max_iterations=cfg.max_iterations,
-            on_step=lambda _e, _tid=tid: board.bump_step(_tid),
-        )
-        _record(tid, res)
+        def run_one(attempt: int):
+            return run_subagent(
+                dimension=dim,
+                annotated_diff=chunk.annotated,
+                default_path=chunk.default_path,
+                llm_config=cfg.llm,
+                workspace=workspace,
+                use_terminal=cfg.use_terminal,
+                max_iterations=cfg.max_iterations,
+                temperature=_retry_temperature(cfg.llm.temperature, attempt) if attempt else None,
+                on_step=lambda _e, _tid=tid: board.bump_step(_tid),
+            )
+
+        res, attempts = _run_with_retries(tid, run_one)
+        _record(tid, res, attempts)
         return tid, res.findings, res.error
 
     def integration_work(tid: str) -> tuple[str, list[Finding], str | None]:
-        board.update(tid, state="running")
         manifest_text = render_manifest(manifest)
-        res = run_subagent(
-            dimension=INTEGRATION,
-            annotated_diff="",
-            default_path=None,  # cross-file findings must each name their own file
-            llm_config=cfg.llm,
-            workspace=workspace,
-            use_terminal=cfg.use_terminal,
-            max_iterations=cfg.max_iterations,
-            task_message=lambda rt: build_integration_message(manifest_text, rt),
-            on_step=lambda _e, _tid=tid: board.bump_step(_tid),
-        )
-        _record(tid, res)
+
+        def run_one(attempt: int):
+            return run_subagent(
+                dimension=INTEGRATION,
+                annotated_diff="",
+                default_path=None,  # cross-file findings must each name their own file
+                llm_config=cfg.llm,
+                workspace=workspace,
+                use_terminal=cfg.use_terminal,
+                max_iterations=cfg.max_iterations,
+                task_message=lambda rt: build_integration_message(manifest_text, rt),
+                temperature=_retry_temperature(cfg.llm.temperature, attempt) if attempt else None,
+                on_step=lambda _e, _tid=tid: board.bump_step(_tid),
+            )
+
+        res, attempts = _run_with_retries(tid, run_one)
+        _record(tid, res, attempts)
         return tid, res.findings, res.error
 
     with live(board) as lv:

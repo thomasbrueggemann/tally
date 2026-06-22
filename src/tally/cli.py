@@ -49,6 +49,8 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     )
     p.add_argument("--concurrency", type=int, default=2, help="Max subagents hitting the local model at once; the rest queue (default 2). Use 1 for a strictly serial server; raise it only for batching backends like vLLM")
     p.add_argument("--max-iterations", type=int, default=8, help="Max agent steps per subagent (default 8)")
+    p.add_argument("--retries", type=int, default=1, help="Extra attempts for a subagent that returns no usable answer; each retry uses a fresh context at a higher temperature (default 1)")
+    p.add_argument("--include-docs", action="store_true", help="Also review prose/lock files (.md, .lock, …); skipped by default")
     p.add_argument("--max-comments", type=int, default=50, help="Cap on inline comments posted (default 50)")
     p.add_argument("--min-severity", choices=SEVERITIES, help="Drop findings weaker than this (e.g. 'medium' to cut nits)")
     p.add_argument("--no-integration", action="store_true", help="Skip the cross-file integration pass (checks that changes across files fit together)")
@@ -181,6 +183,8 @@ def main(argv: list[str] | None = None) -> int:
         use_terminal=cloned and args.explore,
         dry_run=args.dry_run,
         integration=not args.no_integration,
+        retries=args.retries,
+        review_docs=args.include_docs,
     )
 
     console.print(

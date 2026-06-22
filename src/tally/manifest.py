@@ -22,7 +22,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
-from .diff import FileDiff, LineKind, Side
+from .diff import FileDiff, LineKind, Side, is_code_file
 
 # Definition *detectors*, applied to a stripped source line. These intentionally
 # only need to recognise "this line defines a named symbol" and capture the name
@@ -134,7 +134,9 @@ def build_change_manifest(file_diffs: list[FileDiff], max_refs: int = 6) -> Chan
     """Summarise added/removed definitions per file and cross-reference the ones
     that were removed or changed against everywhere they're still used in the PR.
     """
-    reviewable = [fd for fd in file_diffs if fd.is_reviewable]
+    # Symbol analysis is code-only: a name mentioned in a markdown changelog is
+    # not a real reference, so prose files would only add false positives.
+    reviewable = [fd for fd in file_diffs if fd.is_reviewable and is_code_file(fd.path)]
     files: list[FileChanges] = []
     new_lines: dict[str, list[tuple[int, str]]] = {}
     all_added: list[Definition] = []

@@ -108,6 +108,8 @@ Flags override environment variables override defaults.
 | `--dimensions` | | all | comma-separated subset |
 | `--concurrency` | | `2` | max subagents hitting the local model at once; the rest queue. `1` = strictly serial (safest for a single local model); raise only for batching backends like vLLM |
 | `--max-iterations` | | `8` | max agent steps per subagent |
+| `--retries` | | `1` | extra attempts for a subagent that returns no usable answer; each retry is a fresh context at a higher temperature |
+| `--include-docs` | | off | also review prose/lock files (`.md`, `.lock`, …), skipped by default |
 | `--max-comments` | | `50` | cap on inline comments posted |
 | `--min-severity` | | none | drop findings weaker than this (`critical`/`high`/`medium`/`low`/`nit`) |
 | `--no-integration` | | off | skip the cross-file integration pass |
@@ -131,8 +133,17 @@ useful, structured output:
   act via a tool, never prose*. Fewer ways to stall instead of acting.
 - **Diff-only by default.** Code exploration via a terminal is opt-in
   (`--explore`); the default keeps the model on a short, bounded path.
+- **Skip what isn't code.** Prose and lock files (`.md`, `.rst`, `*.lock`, …) are
+  dropped from the fan-out by default — the code-bug dimensions have nothing to
+  do there, and reviewing them just burns local-model calls and tends to provoke
+  dropped-protocol "no report" rows. Opt back in with `--include-docs`.
 - **Nudge-retry.** If a subagent finishes without ever calling `report`, it gets
-  one firm nudge to call the tool, then re-runs.
+  one firm nudge to call the tool, then re-runs within the same context.
+- **Fresh-context retry.** If a subagent still returns no usable answer (dropped
+  the protocol, or a transient error), it's retried from scratch — a new context
+  at a higher temperature, since at `temperature=0` a plain re-run would just
+  reproduce the same non-answer. Successful subagents never retry, so the extra
+  load lands only where a real code file got no review. Tune with `--retries`.
 - **Prose salvage.** If it still won't use the tool, tally scrapes a JSON
   findings list out of the model's prose (fenced ```json``` or bare array) so the
   work isn't lost.

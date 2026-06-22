@@ -200,6 +200,7 @@ def run_subagent(
     allow_recovery: bool = True,
     on_step=None,
     task_message=None,
+    temperature: float | None = None,
 ) -> SubagentResult:
     """Run one dimension over one diff slice and return structured findings.
 
@@ -232,7 +233,7 @@ def run_subagent(
             on_step(event)
 
     try:
-        llm = llm_config.build(usage_id=f"{dimension.key}:{uid}")
+        llm = llm_config.build(usage_id=f"{dimension.key}:{uid}", temperature=temperature)
         agent = Agent(
             llm=llm,
             tools=tools,

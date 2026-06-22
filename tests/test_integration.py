@@ -15,7 +15,7 @@ import pytest
 from tally.diff import parse_patch
 from tally.github import PRInfo, PRRef
 from tally.llmconfig import LLMConfig
-from tally.orchestrator import ReviewConfig, run_review
+from tally.orchestrator import ReviewConfig, build_chunks, run_review
 from tally.reviewers import DIMENSIONS_BY_KEY
 
 PATCH = """\
@@ -239,3 +239,103 @@ def test_integration_pass_can_be_disabled(integration_server, tmp_path):
     )
     outcome = run_review(info, diffs, cfg, str(tmp_path))
     assert not any(f.dimension == "integration" for f in outcome.posted)
+
+
+# --- retry on dropped protocol ---------------------------------------------
+
+def _staged_server(responses):
+    """A mock whose replies follow a fixed per-request script; after it's
+    exhausted it always returns `finish` so the agent loop terminates."""
+    turn = {"n": 0}
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def _json(self, obj):
+            data = json.dumps(obj).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self):
+            self._json({"data": [{"id": "mock"}]})
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length", 0))
+            self.rfile.read(n)
+            i = turn["n"]
+            turn["n"] += 1
+            spec = responses[i] if i < len(responses) else {"type": "tool", "name": "finish", "args": {"message": "done"}}
+            if spec["type"] == "text":
+                msg = {"role": "assistant", "content": spec["content"], "tool_calls": None}
+                fr = "stop"
+            else:
+                msg = {"role": "assistant", "content": None, "tool_calls": [
+                    {"id": f"c{i}", "type": "function",
+                     "function": {"name": spec["name"], "arguments": json.dumps(spec["args"])}}]}
+                fr = "tool_calls"
+            self._json({
+                "id": "m", "object": "chat.completion", "created": 0, "model": "mock",
+                "choices": [{"index": 0, "finish_reason": fr, "message": msg}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            })
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+# attempt 1 drops the protocol on both its turns; a fresh attempt 2 reports.
+_DROP_THEN_REPORT = [
+    {"type": "text", "content": "let me think out loud instead of using the tool"},
+    {"type": "text", "content": "still ignoring the tool after the nudge"},
+    {"type": "tool", "name": "report", "args": {"findings": [
+        {"path": "calc.py", "line": 3, "severity": "high", "title": "div by zero",
+         "body": "divide() does not guard b == 0"}]}},
+]
+
+
+def _solo_pr(server, retries, tmp_path):
+    cfg = ReviewConfig(
+        llm=LLMConfig(model="openai/mock", base_url=server, api_key="x", timeout=20, num_retries=0),
+        dimensions=[DIMENSIONS_BY_KEY["logical-bugs"]],
+        concurrency=1, max_iterations=6, retries=retries, dry_run=True,
+    )
+    fd = parse_patch("calc.py", "modified", PATCH)  # single file -> no integration pass
+    info = PRInfo(
+        ref=PRRef("o", "r", 1), title="t", head_sha="deadbeef", head_ref="feature",
+        head_repo="o/r", base_ref="main", state="open", changed_files=1,
+    )
+    return run_review(info, [fd], cfg, str(tmp_path))
+
+
+def test_retry_recovers_dropped_protocol(tmp_path):
+    srv = _staged_server(_DROP_THEN_REPORT)
+    try:
+        outcome = _solo_pr(f"http://127.0.0.1:{srv.server_address[1]}/v1", retries=1, tmp_path=tmp_path)
+    finally:
+        srv.shutdown()
+    assert [f.line for f in outcome.posted] == [3]  # second attempt's finding survived
+
+
+def test_no_retries_leaves_it_unrecovered(tmp_path):
+    srv = _staged_server(_DROP_THEN_REPORT)
+    try:
+        outcome = _solo_pr(f"http://127.0.0.1:{srv.server_address[1]}/v1", retries=0, tmp_path=tmp_path)
+    finally:
+        srv.shutdown()
+    assert outcome.posted == []  # one attempt, dropped protocol, nothing recovered
+
+
+def test_build_chunks_skips_docs_by_default():
+    code = parse_patch("app.py", "modified", PATCH)
+    doc = parse_patch("README.md", "modified", PATCH)
+
+    def reviewed_paths(**kw):
+        return {f.path for c in build_chunks([code, doc], **kw) for f in c.files}
+
+    assert reviewed_paths() == {"app.py"}  # README.md filtered out by default
+    assert reviewed_paths(skip_docs=False) == {"app.py", "README.md"}  # opted back in

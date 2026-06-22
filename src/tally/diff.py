@@ -23,6 +23,30 @@ from enum import Enum
 
 _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
+# Prose / generated files where the code-bug dimensions have nothing useful to
+# do — reviewing them just burns local-model calls and tends to make small
+# models drop the protocol ("no report"). Skipped from the fan-out by default.
+_DOC_EXTENSIONS = {".md", ".markdown", ".rst", ".txt", ".adoc", ".org", ".tex"}
+_LOCK_FILENAMES = {
+    "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "npm-shrinkwrap.json",
+    "poetry.lock", "uv.lock", "pdm.lock", "cargo.lock", "gemfile.lock",
+    "composer.lock", "go.sum", "flake.lock", "pubspec.lock", "podfile.lock",
+}
+
+
+def is_code_file(path: str) -> bool:
+    """Whether ``path`` is worth handing to a code reviewer.
+
+    Conservative on purpose: only clearly-prose docs and dependency lock files
+    are excluded, so an unusual or extensionless source file is still reviewed.
+    """
+    name = path.rsplit("/", 1)[-1].lower()
+    if name in _LOCK_FILENAMES or name.endswith(".lock"):
+        return False
+    dot = name.rfind(".")
+    ext = name[dot:] if dot > 0 else ""
+    return ext not in _DOC_EXTENSIONS
+
 
 class Side(str, Enum):
     """Which side of the diff a line/comment lives on."""
