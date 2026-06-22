@@ -76,6 +76,15 @@ DIMENSIONS: list[Dimension] = [
 
 DIMENSIONS_BY_KEY = {d.key: d for d in DIMENSIONS}
 
+# Not part of the per-chunk fan-out: this one subagent sees a whole-PR change
+# manifest (built in plain Python) instead of a diff slice, so it can reason
+# about how files fit together without ever holding a large context.
+INTEGRATION = Dimension(
+    key="integration",
+    title="Cross-file integration",
+    focus="Whether changes across multiple files are mutually consistent.",
+)
+
 
 def build_task_message(dimension: Dimension, annotated_diff: str, report_tool: str) -> str:
     """The per-subagent user message: focus + reporting contract + the diff."""
@@ -99,4 +108,44 @@ Do not write any prose or explanation outside the tool call. Do not edit files.
 
 === DIFF ===
 {annotated_diff}
+"""
+
+
+def build_integration_message(manifest: str, report_tool: str) -> str:
+    """The cross-file pass: judge a pre-computed manifest, don't go hunting.
+
+    The model is given concrete leads (symbols that were removed/changed and the
+    exact sites still using them) and asked only to decide which are real breaks
+    — it must not speculate about code it cannot see.
+    """
+    return f"""\
+You are checking whether changes across MULTIPLE files in one pull request fit
+together. You are NOT reviewing any single file's internals — only whether the
+changes are mutually consistent.
+
+Below is a per-file summary of added and removed/changed definitions, plus
+COMPUTED CROSS-REFERENCES: exact places where a removed or changed symbol is
+still used elsewhere in this PR. Each cross-reference is a concrete lead.
+
+Report a finding ONLY when a change breaks a usage, for example:
+  - a function/class/symbol was removed or renamed but is still called at a
+    listed site (and is not re-defined elsewhere); or
+  - a signature changed (parameters / return) but a listed call site still uses
+    the old form.
+Do NOT speculate about code that is not shown. If a symbol was moved (re-defined
+in another file) and the listed usage still resolves, that is fine — report
+nothing for it.
+
+For each real problem, record one finding anchored to the USE site:
+  - path: the file path of the use site (from the cross-references)
+  - line: the exact line number shown for that use site
+  - severity: one of critical | high | medium | low | nit
+  - title: a 3-8 word summary
+  - body: 1-3 sentences naming the symbol and what no longer matches
+
+Call the `{report_tool}` tool exactly once with all findings (an empty list if
+the changes are consistent), then call `finish`. Never reply in prose.
+
+=== CHANGE MANIFEST ===
+{manifest}
 """

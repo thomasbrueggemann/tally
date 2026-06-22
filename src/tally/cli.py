@@ -47,10 +47,11 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         "--dimensions",
         help="Comma-separated subset of: " + ", ".join(d.key for d in DIMENSIONS),
     )
-    p.add_argument("--concurrency", type=int, default=4, help="Max subagents running at once (default 4)")
+    p.add_argument("--concurrency", type=int, default=2, help="Max subagents hitting the local model at once; the rest queue (default 2). Use 1 for a strictly serial server; raise it only for batching backends like vLLM")
     p.add_argument("--max-iterations", type=int, default=8, help="Max agent steps per subagent (default 8)")
     p.add_argument("--max-comments", type=int, default=50, help="Cap on inline comments posted (default 50)")
     p.add_argument("--min-severity", choices=SEVERITIES, help="Drop findings weaker than this (e.g. 'medium' to cut nits)")
+    p.add_argument("--no-integration", action="store_true", help="Skip the cross-file integration pass (checks that changes across files fit together)")
     p.add_argument("--no-native-tools", action="store_true", help="Use prompt-based tool calling (for models without native tool support)")
     p.add_argument("--no-clone", action="store_true", help="Do not clone the branch; review from the diff only")
     p.add_argument("--explore", action="store_true", help="Give subagents a terminal to read the cloned code (off by default; can make small models wander)")
@@ -179,11 +180,13 @@ def main(argv: list[str] | None = None) -> int:
         min_severity=args.min_severity,
         use_terminal=cloned and args.explore,
         dry_run=args.dry_run,
+        integration=not args.no_integration,
     )
 
     console.print(
         f"[bold]Reviewing[/] with [cyan]{llm.normalized_model()}[/] at "
-        f"[cyan]{llm.base_url}[/] · {len(dimensions)} dimensions · "
+        f"[cyan]{llm.base_url}[/] · {len(dimensions)} dimensions"
+        f"{' + integration' if cfg.integration else ''} · "
         f"{'explore on' if cfg.use_terminal else 'diff-only'}\n"
     )
 

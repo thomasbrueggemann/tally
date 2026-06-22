@@ -16,7 +16,8 @@ from . import github
 from .diff import FileDiff
 from .findings import Finding, validate_and_dedupe
 from .llmconfig import LLMConfig
-from .reviewers import DIMENSIONS, Dimension
+from .manifest import build_change_manifest, has_cross_file_signal, render_manifest
+from .reviewers import DIMENSIONS, INTEGRATION, Dimension, build_integration_message
 from .subagent import run_subagent
 from .ui import StatusBoard, console, live
 
@@ -69,12 +70,21 @@ def build_chunks(file_diffs: list[FileDiff], char_budget: int = 9000) -> list[Ch
 class ReviewConfig:
     llm: LLMConfig
     dimensions: list[Dimension] = field(default_factory=lambda: list(DIMENSIONS))
-    concurrency: int = 4
+    # Peak number of subagents (hence in-flight completions) hitting the local
+    # server at once; the rest queue in the thread pool. Kept low on purpose: a
+    # single local model mostly serializes requests, so over-subscribing it just
+    # time-slices every request, blows past the per-call timeout, and triggers
+    # retries that pile on more load. Prefer slower-but-precise over starving it.
+    concurrency: int = 2
     max_iterations: int = 8
     use_terminal: bool = False
     max_comments: int = 50
     min_severity: str | None = None
     dry_run: bool = False
+    # One extra subagent that checks whether changes across files fit together
+    # (renamed/removed symbols still used, signature changes callers missed). It
+    # shares the same concurrency cap, so it's queued like any other subagent.
+    integration: bool = True
 
 
 @dataclass
@@ -119,9 +129,31 @@ def run_review(info: github.PRInfo, file_diffs: list[FileDiff], cfg: ReviewConfi
             jobs.append((tid, dim, chunk))
             board.add(tid, dim.title, chunk.scope)
 
+    # The cross-file pass is one extra subagent fed a whole-PR manifest rather
+    # than a diff slice. It only runs when ≥2 files changed and we found a
+    # concrete cross-file lead — otherwise there's nothing for it to verify.
+    manifest = build_change_manifest(file_diffs)
+    integration_tid: str | None = None
+    if cfg.integration and has_cross_file_signal(manifest):
+        integration_tid = _task_id(INTEGRATION.key, 0)
+        board.add(integration_tid, INTEGRATION.title, f"{manifest.file_count} files")
+
     results: dict[str, list[Finding]] = {}
     errors: list[str] = []
     file_map = {fd.path: fd for fd in file_diffs}
+
+    def _record(tid: str, res) -> None:
+        if res.error:
+            board.update(tid, state="failed", findings=len(res.findings), note=_short_error(res.error))
+        elif res.findings:
+            note = "recovered from prose" if res.recovered else ""
+            board.update(tid, state="done", findings=len(res.findings), steps=res.steps, note=note)
+        elif res.reported:
+            board.update(tid, state="empty", findings=0, steps=res.steps)
+        else:
+            # Finished without ever calling the tool and nothing salvageable.
+            board.update(tid, state="noreport", findings=0, steps=res.steps,
+                         note="model didn't call the tool")
 
     def work(tid: str, dim: Dimension, chunk: Chunk) -> tuple[str, list[Finding], str | None]:
         board.update(tid, state="running")
@@ -135,22 +167,31 @@ def run_review(info: github.PRInfo, file_diffs: list[FileDiff], cfg: ReviewConfi
             max_iterations=cfg.max_iterations,
             on_step=lambda _e, _tid=tid: board.bump_step(_tid),
         )
-        if res.error:
-            board.update(tid, state="failed", findings=len(res.findings), note=_short_error(res.error))
-        elif res.findings:
-            note = "recovered from prose" if res.recovered else ""
-            board.update(tid, state="done", findings=len(res.findings), steps=res.steps, note=note)
-        elif res.reported:
-            board.update(tid, state="empty", findings=0, steps=res.steps)
-        else:
-            # Finished without ever calling the tool and nothing salvageable.
-            board.update(tid, state="noreport", findings=0, steps=res.steps,
-                         note="model didn't call the tool")
+        _record(tid, res)
+        return tid, res.findings, res.error
+
+    def integration_work(tid: str) -> tuple[str, list[Finding], str | None]:
+        board.update(tid, state="running")
+        manifest_text = render_manifest(manifest)
+        res = run_subagent(
+            dimension=INTEGRATION,
+            annotated_diff="",
+            default_path=None,  # cross-file findings must each name their own file
+            llm_config=cfg.llm,
+            workspace=workspace,
+            use_terminal=cfg.use_terminal,
+            max_iterations=cfg.max_iterations,
+            task_message=lambda rt: build_integration_message(manifest_text, rt),
+            on_step=lambda _e, _tid=tid: board.bump_step(_tid),
+        )
+        _record(tid, res)
         return tid, res.findings, res.error
 
     with live(board) as lv:
         with ThreadPoolExecutor(max_workers=max(1, cfg.concurrency)) as pool:
             futures = [pool.submit(work, tid, dim, chunk) for tid, dim, chunk in jobs]
+            if integration_tid:
+                futures.append(pool.submit(integration_work, integration_tid))
             pending = set(futures)
             while pending:
                 done, pending = _wait_some(pending)

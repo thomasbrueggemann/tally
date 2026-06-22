@@ -137,3 +137,105 @@ def test_full_pipeline_dry_run(mock_server, tmp_path):
     assert "divide" in f.body.lower()
     assert outcome.dropped == 1
     assert not outcome.errors
+
+
+# --- cross-file integration pass -------------------------------------------
+
+# lib.py renames parse_config -> load_config; app.py still calls the old name.
+LIB_PATCH = """\
+@@ -1,3 +1,3 @@
+ import os
+-def parse_config(path):
++def load_config(path):
+     return open(path).read()
+"""
+
+APP_PATCH = """\
+@@ -1,3 +1,4 @@
+ from lib import parse_config
++settings = parse_config("app.toml")
+ run()
+"""
+
+
+class _IntegrationHandler(_Handler):
+    """Reports a finding only when it sees the cross-file manifest, so the
+    per-chunk reviewers stay silent and the assertion isolates the integration
+    subagent."""
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", 0))
+        body = json.loads(self.rfile.read(length) or b"{}")
+        messages = body.get("messages", [])
+        text = json.dumps(messages)
+        if any(m.get("role") == "tool" for m in messages):
+            args = {"message": "done"}
+            name = "finish"
+        elif "CHANGE MANIFEST" in text:
+            name = "report"
+            args = {"findings": [{
+                "path": "app.py", "line": 2, "severity": "high",
+                "title": "Stale caller after rename",
+                "body": "parse_config was renamed to load_config but app.py still calls it.",
+            }]}
+        else:
+            name, args = "report", {"findings": []}  # per-chunk reviewers: nothing
+        tool_call = {"id": "c", "type": "function",
+                     "function": {"name": name, "arguments": json.dumps(args)}}
+        self._json({
+            "id": "chatcmpl-mock", "object": "chat.completion", "created": 0,
+            "model": body.get("model", "mock"),
+            "choices": [{"index": 0, "finish_reason": "tool_calls",
+                         "message": {"role": "assistant", "content": None, "tool_calls": [tool_call]}}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        })
+
+
+@pytest.fixture
+def integration_server():
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _IntegrationHandler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    yield f"http://127.0.0.1:{srv.server_address[1]}/v1"
+    srv.shutdown()
+
+
+def test_integration_pass_flags_cross_file_break(integration_server, tmp_path):
+    cfg = ReviewConfig(
+        llm=LLMConfig(model="openai/mock", base_url=integration_server, api_key="x", timeout=30, num_retries=0),
+        dimensions=[DIMENSIONS_BY_KEY["logical-bugs"]],
+        concurrency=1,  # the integration subagent must queue behind the others
+        max_iterations=6,
+        dry_run=True,
+    )
+    diffs = [parse_patch("lib.py", "modified", LIB_PATCH), parse_patch("app.py", "modified", APP_PATCH)]
+    info = PRInfo(
+        ref=PRRef("o", "r", 1), title="t", head_sha="deadbeef", head_ref="feature",
+        head_repo="o/r", base_ref="main", state="open", changed_files=2,
+    )
+    outcome = run_review(info, diffs, cfg, str(tmp_path))
+
+    assert not outcome.errors
+    integration = [f for f in outcome.posted if f.dimension == "integration"]
+    assert len(integration) == 1
+    f = integration[0]
+    assert f.path == "app.py" and f.line == 2
+    assert "parse_config" in f.body
+
+
+def test_integration_pass_can_be_disabled(integration_server, tmp_path):
+    cfg = ReviewConfig(
+        llm=LLMConfig(model="openai/mock", base_url=integration_server, api_key="x", timeout=30, num_retries=0),
+        dimensions=[DIMENSIONS_BY_KEY["logical-bugs"]],
+        concurrency=1,
+        max_iterations=6,
+        dry_run=True,
+        integration=False,
+    )
+    diffs = [parse_patch("lib.py", "modified", LIB_PATCH), parse_patch("app.py", "modified", APP_PATCH)]
+    info = PRInfo(
+        ref=PRRef("o", "r", 1), title="t", head_sha="deadbeef", head_ref="feature",
+        head_repo="o/r", base_ref="main", state="open", changed_files=2,
+    )
+    outcome = run_review(info, diffs, cfg, str(tmp_path))
+    assert not any(f.dimension == "integration" for f in outcome.posted)

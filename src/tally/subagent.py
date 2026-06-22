@@ -199,6 +199,7 @@ def run_subagent(
     max_iterations: int = 8,
     allow_recovery: bool = True,
     on_step=None,
+    task_message=None,
 ) -> SubagentResult:
     """Run one dimension over one diff slice and return structured findings.
 
@@ -206,6 +207,10 @@ def run_subagent(
       * minimal toolset (report + finish only — no `think`) to limit wandering;
       * a single firm nudge if the model never calls the tool;
       * prose salvage as a last resort so dropped-protocol answers aren't lost.
+
+    ``task_message`` lets a caller supply the opening user message instead of the
+    default per-diff one — it's a callable ``(report_tool_name) -> str`` (used by
+    the cross-file integration pass, which sends a manifest rather than a diff).
     """
     sink = _Sink()
     uid = uuid.uuid4().hex[:8]
@@ -244,7 +249,11 @@ def run_subagent(
             stuck_detection=True,
             callbacks=[_cb],
         )
-        conv.send_message(build_task_message(dimension, annotated_diff, report_tool_name()))
+        if task_message is not None:
+            msg = task_message(report_tool_name())
+        else:
+            msg = build_task_message(dimension, annotated_diff, report_tool_name())
+        conv.send_message(msg)
         conv.run()
 
         recovered = False

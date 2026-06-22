@@ -107,11 +107,15 @@ def test_interactive_setup_scripts(monkeypatch):
     def fake_ask(prompt, **kw):
         return next(answers)
 
+    import io as _io
+    from rich.console import Console
+
     monkeypatch.setattr(I, "Prompt", type("P", (), {"ask": staticmethod(fake_ask)}))
     monkeypatch.setattr(LLMConfig, "list_models", lambda self, **kw: ["m-one", "m-two"])
 
+    quiet = Console(file=_io.StringIO())
     cfg = LLMConfig()
-    out = I.setup_llm_interactively(cfg, {"base_url": False, "api_key": False, "model": False}, console=None)
+    out = I.setup_llm_interactively(cfg, {"base_url": False, "api_key": False, "model": False}, console=quiet)
     assert out.base_url == "http://host:9000/v1"
     assert out.api_key == "sk-secret"
     assert out.model == "m-two"  # picked #2 from the list
