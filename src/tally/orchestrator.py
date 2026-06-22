@@ -9,6 +9,7 @@ own fresh context, so nothing ever accumulates a large window.
 from __future__ import annotations
 
 import shutil
+import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 
@@ -19,7 +20,7 @@ from .llmconfig import LLMConfig
 from .manifest import build_change_manifest, has_cross_file_signal, render_manifest
 from .reviewers import DIMENSIONS, INTEGRATION, Dimension, build_integration_message
 from .subagent import run_subagent
-from .ui import StatusBoard, console, live
+from .ui import StatusBoard, TallyApp, console, extract_step_record, live
 
 
 @dataclass
@@ -144,22 +145,18 @@ def _retry_temperature(base: float, attempt: int) -> float:
     return round(min(0.6, max(base, 0.0) + 0.3 * attempt), 2)
 
 
-def run_review(info: github.PRInfo, file_diffs: list[FileDiff], cfg: ReviewConfig, workspace: str) -> ReviewOutcome:
+def _setup_review(
+    file_diffs: list[FileDiff], cfg: ReviewConfig, board: StatusBoard
+) -> tuple[list[tuple[str, "Dimension", "Chunk"]], str | None, object, dict]:
+    """Populate *board* with task rows and return (jobs, integration_tid, manifest, file_map).
+
+    Returns ([], None, None, {}) when there is nothing to review (caller should
+    check for an empty jobs list and return early).
+    """
     chunks = build_chunks(file_diffs, skip_docs=not cfg.review_docs)
     if not chunks:
-        skipped_docs = [
-            fd for fd in file_diffs if fd.is_reviewable and not is_code_file(fd.path)
-        ]
-        if skipped_docs and not cfg.review_docs:
-            console.print(
-                f"[yellow]No code changes to review — skipped {len(skipped_docs)} "
-                "doc/lock file(s). Pass [bold]--include-docs[/] to review them.[/]"
-            )
-        else:
-            console.print("[yellow]No reviewable changes in this PR (binary/removed only).[/]")
-        return ReviewOutcome([], [], 0, 0, [])
+        return [], None, None, {}
 
-    board = StatusBoard()
     jobs: list[tuple[str, Dimension, Chunk]] = []
     for dim in cfg.dimensions:
         for i, chunk in enumerate(chunks):
@@ -167,18 +164,29 @@ def run_review(info: github.PRInfo, file_diffs: list[FileDiff], cfg: ReviewConfi
             jobs.append((tid, dim, chunk))
             board.add(tid, dim.title, chunk.scope)
 
-    # The cross-file pass is one extra subagent fed a whole-PR manifest rather
-    # than a diff slice. It only runs when ≥2 files changed and we found a
-    # concrete cross-file lead — otherwise there's nothing for it to verify.
     manifest = build_change_manifest(file_diffs)
     integration_tid: str | None = None
     if cfg.integration and has_cross_file_signal(manifest):
         integration_tid = _task_id(INTEGRATION.key, 0)
         board.add(integration_tid, INTEGRATION.title, f"{manifest.file_count} files")
 
+    file_map = {fd.path: fd for fd in file_diffs}
+    return jobs, integration_tid, manifest, file_map
+
+
+def _execute_review(
+    board: StatusBoard,
+    jobs: list[tuple[str, "Dimension", "Chunk"]],
+    integration_tid: str | None,
+    manifest,
+    cfg: ReviewConfig,
+    workspace: str,
+    info: "github.PRInfo",
+    file_map: dict,
+) -> ReviewOutcome:
+    """Run all subagent jobs and return the final outcome. No UI concerns."""
     results: dict[str, list[Finding]] = {}
     errors: list[str] = []
-    file_map = {fd.path: fd for fd in file_diffs}
 
     def _record(tid: str, res, attempts: int) -> None:
         tries = f" · {attempts} tries" if attempts > 1 else ""
@@ -193,14 +201,13 @@ def run_review(info: github.PRInfo, file_diffs: list[FileDiff], cfg: ReviewConfi
             board.update(tid, state="empty", findings=0, steps=res.steps,
                          note=(f"clean on try {attempts}" if attempts > 1 else ""))
         else:
-            # Finished without ever calling the tool and nothing salvageable.
             note = f"no report after {attempts} tries" if attempts > 1 else "model didn't call the tool"
             board.update(tid, state="noreport", findings=0, steps=res.steps, note=note)
 
     def _run_with_retries(tid: str, run_one) -> tuple[object, int]:
         """Call ``run_one(attempt)`` until it yields a usable answer, up to
-        ``cfg.retries`` extra times. Each retry runs in a fresh context (a new
-        ``run_subagent`` call) at a warmer temperature."""
+        ``cfg.retries`` extra times. Each retry runs in a fresh context at a
+        warmer temperature."""
         total = 1 + max(0, cfg.retries)
         res = None
         for attempt in range(total):
@@ -210,6 +217,9 @@ def run_review(info: github.PRInfo, file_diffs: list[FileDiff], cfg: ReviewConfi
             if not _needs_retry(res):
                 return res, attempt + 1
         return res, total
+
+    def _on_step(event, step_num: int, tid: str) -> None:
+        board.record_step(tid, extract_step_record(event, step_num))
 
     def work(tid: str, dim: Dimension, chunk: Chunk) -> tuple[str, list[Finding], str | None]:
         def run_one(attempt: int):
@@ -222,61 +232,52 @@ def run_review(info: github.PRInfo, file_diffs: list[FileDiff], cfg: ReviewConfi
                 use_terminal=cfg.use_terminal,
                 max_iterations=cfg.max_iterations,
                 temperature=_retry_temperature(cfg.llm.temperature, attempt) if attempt else None,
-                on_step=lambda _e, _tid=tid: board.bump_step(_tid),
+                on_step=lambda e, n, _tid=tid: _on_step(e, n, _tid),
             )
-
         res, attempts = _run_with_retries(tid, run_one)
         _record(tid, res, attempts)
         return tid, res.findings, res.error
 
     def integration_work(tid: str) -> tuple[str, list[Finding], str | None]:
         manifest_text = render_manifest(manifest)
-
         def run_one(attempt: int):
             return run_subagent(
                 dimension=INTEGRATION,
                 annotated_diff="",
-                default_path=None,  # cross-file findings must each name their own file
+                default_path=None,
                 llm_config=cfg.llm,
                 workspace=workspace,
                 use_terminal=cfg.use_terminal,
                 max_iterations=cfg.max_iterations,
                 task_message=lambda rt: build_integration_message(manifest_text, rt),
                 temperature=_retry_temperature(cfg.llm.temperature, attempt) if attempt else None,
-                on_step=lambda _e, _tid=tid: board.bump_step(_tid),
+                on_step=lambda e, n, _tid=tid: _on_step(e, n, _tid),
             )
-
         res, attempts = _run_with_retries(tid, run_one)
         _record(tid, res, attempts)
         return tid, res.findings, res.error
 
-    with live(board) as lv:
-        with ThreadPoolExecutor(max_workers=max(1, cfg.concurrency)) as pool:
-            futures = [pool.submit(work, tid, dim, chunk) for tid, dim, chunk in jobs]
-            if integration_tid:
-                futures.append(pool.submit(integration_work, integration_tid))
-            pending = set(futures)
-            while pending:
-                done, pending = _wait_some(pending)
-                for fut in done:
-                    try:
-                        tid, findings, err = fut.result()
-                    except Exception as e:  # never let one worker crash the run
-                        errors.append(f"worker crashed: {type(e).__name__}: {e}")
-                        continue
-                    results[tid] = findings
-                    if err:
-                        errors.append(f"{tid}: {err}")
-                lv.update(board.render())
-        lv.update(board.render())
+    with ThreadPoolExecutor(max_workers=max(1, cfg.concurrency)) as pool:
+        futures = [pool.submit(work, tid, dim, chunk) for tid, dim, chunk in jobs]
+        if integration_tid:
+            futures.append(pool.submit(integration_work, integration_tid))
+        pending = set(futures)
+        while pending:
+            done_futs, pending = _wait_some(pending)
+            for fut in done_futs:
+                try:
+                    tid, findings, err = fut.result()
+                except Exception as e:
+                    errors.append(f"worker crashed: {type(e).__name__}: {e}")
+                    continue
+                results[tid] = findings
+                if err:
+                    errors.append(f"{tid}: {err}")
 
     all_findings = [f for fs in results.values() for f in fs]
     vr = validate_and_dedupe(all_findings, file_map)
 
-    # Drop low-value findings (small models over-report), prioritize by
-    # severity, then cap to avoid spamming the PR.
     from .findings import _SEV_RANK, filter_min_severity
-
     valid = filter_min_severity(vr.valid, cfg.min_severity)
     valid.sort(key=lambda f: _SEV_RANK.get(f.normalized_severity(), 9))
     posted = valid[: cfg.max_comments]
@@ -304,6 +305,62 @@ def run_review(info: github.PRInfo, file_diffs: list[FileDiff], cfg: ReviewConfi
         errors=errors,
         review_url=review_url,
     )
+
+
+def run_review(info: github.PRInfo, file_diffs: list[FileDiff], cfg: ReviewConfig, workspace: str) -> ReviewOutcome:
+    """Run the review with a plain rich.live status table (no interactivity)."""
+    board = StatusBoard()
+    jobs, integration_tid, manifest, file_map = _setup_review(file_diffs, cfg, board)
+    if not jobs:
+        _print_no_chunks(file_diffs, cfg)
+        return ReviewOutcome([], [], 0, 0, [])
+
+    with live(board):
+        return _execute_review(board, jobs, integration_tid, manifest, cfg, workspace, info, file_map)
+
+
+def run_review_with_tui(
+    info: github.PRInfo, file_diffs: list[FileDiff], cfg: ReviewConfig, workspace: str
+) -> ReviewOutcome:
+    """Run the review with the interactive Textual TUI.
+
+    The TUI runs in the main thread (textual owns the event loop); orchestration
+    runs in a background thread and posts updates to the shared StatusBoard.
+    The TUI stays alive after the review finishes so the user can browse results;
+    it exits when they press q.
+    """
+    board = StatusBoard()
+    jobs, integration_tid, manifest, file_map = _setup_review(file_diffs, cfg, board)
+    if not jobs:
+        _print_no_chunks(file_diffs, cfg)
+        return ReviewOutcome([], [], 0, 0, [])
+
+    outcome_ref: list[ReviewOutcome | None] = [None]
+
+    def _background() -> None:
+        outcome_ref[0] = _execute_review(
+            board, jobs, integration_tid, manifest, cfg, workspace, info, file_map
+        )
+
+    t = threading.Thread(target=_background, daemon=True)
+    t.start()
+
+    app = TallyApp(board=board, pr_title=f"{info.ref.slug}#{info.ref.number}")
+    app.run()
+
+    t.join(timeout=10)
+    return outcome_ref[0] or ReviewOutcome([], [], 0, 0, ["TUI exited before review finished"])
+
+
+def _print_no_chunks(file_diffs: list[FileDiff], cfg: ReviewConfig) -> None:
+    skipped_docs = [fd for fd in file_diffs if fd.is_reviewable and not is_code_file(fd.path)]
+    if skipped_docs and not cfg.review_docs:
+        console.print(
+            f"[yellow]No code changes to review — skipped {len(skipped_docs)} "
+            "doc/lock file(s). Pass [bold]--include-docs[/] to review them.[/]"
+        )
+    else:
+        console.print("[yellow]No reviewable changes in this PR (binary/removed only).[/]")
 
 
 def _wait_some(pending):

@@ -28,7 +28,7 @@ from . import github
 from .findings import SEVERITIES, Finding
 from .interactive import is_interactive, setup_llm_interactively
 from .llmconfig import LLMConfig
-from .orchestrator import ReviewConfig, cleanup_workspace, run_review
+from .orchestrator import ReviewConfig, cleanup_workspace, run_review_with_tui as run_review
 from .reviewers import DIMENSIONS, DIMENSIONS_BY_KEY
 from .ui import console
 

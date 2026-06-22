@@ -230,7 +230,7 @@ def run_subagent(
     def _cb(event) -> None:
         steps["n"] += 1
         if on_step is not None:
-            on_step(event)
+            on_step(event, steps["n"])
 
     try:
         llm = llm_config.build(usage_id=f"{dimension.key}:{uid}", temperature=temperature)
