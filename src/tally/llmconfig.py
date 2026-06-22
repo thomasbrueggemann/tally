@@ -139,14 +139,17 @@ class LLMConfig:
         ids = [m.get("id") for m in items if isinstance(m, dict) and m.get("id")]
         return sorted(str(i) for i in ids)
 
-    def build(self, usage_id: str) -> LLM:
+    def build(self, usage_id: str, temperature: float | None = None) -> LLM:
         return LLM(
             usage_id=usage_id,
             model=self.normalized_model(),
             base_url=self.base_url,
             api_key=SecretStr(self.api_key),
             native_tool_calling=self.native_tool_calling,
-            temperature=self.temperature,
+            # A retry of a protocol-dropping subagent passes a higher temperature
+            # here: at temperature 0 the same prompt is deterministic, so a plain
+            # re-run would reproduce the exact same non-answer.
+            temperature=self.temperature if temperature is None else temperature,
             max_output_tokens=self.max_output_tokens,
             timeout=self.timeout,
             num_retries=self.num_retries,

@@ -107,11 +107,15 @@ def test_interactive_setup_scripts(monkeypatch):
     def fake_ask(prompt, **kw):
         return next(answers)
 
+    import io as _io
+    from rich.console import Console
+
     monkeypatch.setattr(I, "Prompt", type("P", (), {"ask": staticmethod(fake_ask)}))
     monkeypatch.setattr(LLMConfig, "list_models", lambda self, **kw: ["m-one", "m-two"])
 
+    quiet = Console(file=_io.StringIO())
     cfg = LLMConfig()
-    out = I.setup_llm_interactively(cfg, {"base_url": False, "api_key": False, "model": False}, console=None)
+    out = I.setup_llm_interactively(cfg, {"base_url": False, "api_key": False, "model": False}, console=quiet)
     assert out.base_url == "http://host:9000/v1"
     assert out.api_key == "sk-secret"
     assert out.model == "m-two"  # picked #2 from the list
@@ -294,3 +298,36 @@ def test_clean_report_is_not_noreport(tmp_path):
         srv.shutdown()
     assert res.reported is True
     assert res.findings == []
+
+
+# --------------------------------------------------------------------------- #
+# Retry policy
+# --------------------------------------------------------------------------- #
+def test_needs_retry_only_on_no_usable_answer():
+    from tally.orchestrator import _needs_retry
+    from tally.subagent import SubagentResult
+
+    # No usable answer -> retry.
+    assert _needs_retry(SubagentResult(error="boom"))
+    assert _needs_retry(SubagentResult(reported=False, findings=[]))  # dropped protocol
+    # Terminal results -> never retry.
+    assert not _needs_retry(SubagentResult(reported=True, findings=[]))  # clean
+    assert not _needs_retry(SubagentResult(reported=True, findings=[Finding("d", "a.py", 1, "x")]))
+    assert not _needs_retry(SubagentResult(reported=False, recovered=True,
+                                           findings=[Finding("d", "a.py", 1, "x")]))  # salvaged
+
+
+def test_retry_temperature_escalates_off_zero():
+    from tally.orchestrator import _retry_temperature
+
+    # At temperature 0 a re-run is deterministic, so each retry must warm up.
+    assert _retry_temperature(0.0, 1) == 0.3
+    assert _retry_temperature(0.0, 2) == 0.6
+    assert _retry_temperature(0.0, 5) == 0.6  # capped
+    assert _retry_temperature(0.5, 1) == 0.6  # never below the configured base
+
+
+def test_build_honors_temperature_override():
+    cfg = LLMConfig(model="openai/mock", temperature=0.0)
+    assert cfg.build("u").temperature == 0.0
+    assert cfg.build("u", temperature=0.4).temperature == 0.4

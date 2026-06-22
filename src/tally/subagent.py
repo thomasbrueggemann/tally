@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import json
 import re
-import threading
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -83,49 +82,28 @@ class _ReportExecutor(ToolExecutor):
 
 
 class ReportTool(ToolDefinition):
-    """The subagent's report-back channel. Bound to a sink via a closure factory."""
+    """The subagent's report-back channel. One instance per subagent, bound to its sink."""
 
     @classmethod
     def create(cls, conv_state=None, **params) -> Sequence["ReportTool"]:  # pragma: no cover
-        # Real instances are built by `_report_factory`; this satisfies the ABC.
-        return [
-            cls(
-                name="report",
-                description=_REPORT_DESC,
-                action_type=ReportAction,
-                observation_type=ReportObservation,
-                executor=_ReportExecutor([]),
-            )
-        ]
+        raise NotImplementedError("Use _make_report_tool(sink) to create bound instances.")
 
 
-_name_lock = threading.Lock()
-_report_name: str | None = None
+_REPORT_TOOL_NAME = "report"
 
 
 def report_tool_name() -> str:
-    """The tool name the LLM actually sees (the SDK derives it from the Action)."""
-    global _report_name
-    with _name_lock:
-        if _report_name is None:
-            tool = ReportTool.create()[0]
-            _report_name = tool.name
-        return _report_name
+    return _REPORT_TOOL_NAME
 
 
-def _report_factory(sink: _Sink):
-    def factory(conv_state=None, **params) -> Sequence[ReportTool]:
-        return [
-            ReportTool(
-                name="report",
-                description=_REPORT_DESC,
-                action_type=ReportAction,
-                observation_type=ReportObservation,
-                executor=_ReportExecutor(sink),
-            )
-        ]
-
-    return factory
+def _make_report_tool(sink: _Sink) -> ReportTool:
+    return ReportTool(
+        name=_REPORT_TOOL_NAME,
+        description=_REPORT_DESC,
+        action_type=ReportAction,
+        observation_type=ReportObservation,
+        executor=_ReportExecutor(sink),
+    )
 
 
 _JSON_FENCE = re.compile(r"```(?:json)?\s*(\[.*?\]|\{.*?\})\s*```", re.DOTALL)
@@ -199,6 +177,8 @@ def run_subagent(
     max_iterations: int = 8,
     allow_recovery: bool = True,
     on_step=None,
+    task_message=None,
+    temperature: float | None = None,
 ) -> SubagentResult:
     """Run one dimension over one diff slice and return structured findings.
 
@@ -206,11 +186,15 @@ def run_subagent(
       * minimal toolset (report + finish only — no `think`) to limit wandering;
       * a single firm nudge if the model never calls the tool;
       * prose salvage as a last resort so dropped-protocol answers aren't lost.
+
+    ``task_message`` lets a caller supply the opening user message instead of the
+    default per-diff one — it's a callable ``(report_tool_name) -> str`` (used by
+    the cross-file integration pass, which sends a manifest rather than a diff).
     """
     sink = _Sink()
     uid = uuid.uuid4().hex[:8]
     reg_name = f"tally_report_{uid}"
-    register_tool(reg_name, _report_factory(sink))
+    register_tool(reg_name, _make_report_tool(sink))  # instance, not a callable factory
 
     tools = [Tool(name=reg_name)]
     if use_terminal:
@@ -224,10 +208,10 @@ def run_subagent(
     def _cb(event) -> None:
         steps["n"] += 1
         if on_step is not None:
-            on_step(event)
+            on_step(event, steps["n"])
 
     try:
-        llm = llm_config.build(usage_id=f"{dimension.key}:{uid}")
+        llm = llm_config.build(usage_id=f"{dimension.key}:{uid}", temperature=temperature)
         agent = Agent(
             llm=llm,
             tools=tools,
@@ -244,7 +228,11 @@ def run_subagent(
             stuck_detection=True,
             callbacks=[_cb],
         )
-        conv.send_message(build_task_message(dimension, annotated_diff, report_tool_name()))
+        if task_message is not None:
+            msg = task_message(report_tool_name())
+        else:
+            msg = build_task_message(dimension, annotated_diff, report_tool_name())
+        conv.send_message(msg)
         conv.run()
 
         recovered = False

@@ -39,6 +39,15 @@ Each runs as its own independent subagent:
 | `test-coverage` | new/changed logic with no test exercising it |
 | `redundancy` | duplicated logic, copy-paste, reinventing existing helpers |
 
+Plus one **cross-file integration** pass (on by default, `--no-integration` to
+skip). Unlike the per-file reviewers, it sees a compact, whole-PR *change
+manifest* — which symbols each file added or removed/changed, and the exact
+sites where a removed or changed symbol is still used elsewhere in the PR. The
+orchestrator computes those cross-references in plain Python and the subagent
+only judges which are real breaks (a renamed function whose callers weren't
+updated, a signature change a caller still uses the old way). The context stays
+tiny even on a big PR, so it still runs on a small local model.
+
 ## Requirements
 
 - Python ≥ 3.11
@@ -69,9 +78,23 @@ tally https://github.com/owner/repo/pull/123 \
 # See findings without posting anything
 tally owner/repo#123 --dry-run
 
-# Only some dimensions, more parallelism
+# Only some dimensions; raise parallelism for a batching backend (e.g. vLLM)
 tally <PR> --dimensions logical-bugs,regressions --concurrency 6
+
+# Omit the connection flags → tally prompts for them, with a model picker
+tally https://github.com/owner/repo/pull/123
 ```
+
+### Interactive setup
+
+If you don't pass `--base-url`, `--api-key`, or `--model` (and they aren't set
+via env), tally prompts for the missing ones before the review — and once the
+URL and key are known it queries the endpoint's `/v1/models` and shows a numbered
+**menu so you can pick a model instead of typing its id** (falls back to a
+free-text prompt if the endpoint doesn't list models). The API key entry is
+masked. Prompting only happens on a TTY; non-interactive runs (CI, pipes) use
+flags/env/defaults as before. Everything else — `--dry-run`, `--dimensions`,
+etc. — stays a flag.
 
 ### Configuration
 
@@ -83,10 +106,13 @@ Flags override environment variables override defaults.
 | `--base-url` | `TALLY_BASE_URL` / `LLM_BASE_URL` | `http://localhost:8080/v1` | OpenAI-compatible endpoint |
 | `--api-key` | `TALLY_API_KEY` / `LLM_API_KEY` | `local` | usually ignored by local servers |
 | `--dimensions` | | all | comma-separated subset |
-| `--concurrency` | | `4` | max subagents running at once |
+| `--concurrency` | | `2` | max subagents hitting the local model at once; the rest queue. `1` = strictly serial (safest for a single local model); raise only for batching backends like vLLM |
 | `--max-iterations` | | `8` | max agent steps per subagent |
+| `--retries` | | `1` | extra attempts for a subagent that returns no usable answer; each retry is a fresh context at a higher temperature |
+| `--include-docs` | | off | also review prose/lock files (`.md`, `.lock`, …), skipped by default |
 | `--max-comments` | | `50` | cap on inline comments posted |
 | `--min-severity` | | none | drop findings weaker than this (`critical`/`high`/`medium`/`low`/`nit`) |
+| `--no-integration` | | off | skip the cross-file integration pass |
 | `--no-native-tools` | | off | prompt-based tool calling for models without native tool support |
 | `--explore` | | off | give subagents a terminal to read the cloned worktree (clones the branch; can make small models wander) |
 | `--no-clone` | | off | never clone, even with `--explore` |
@@ -107,8 +133,17 @@ useful, structured output:
   act via a tool, never prose*. Fewer ways to stall instead of acting.
 - **Diff-only by default.** Code exploration via a terminal is opt-in
   (`--explore`); the default keeps the model on a short, bounded path.
+- **Skip what isn't code.** Prose and lock files (`.md`, `.rst`, `*.lock`, …) are
+  dropped from the fan-out by default — the code-bug dimensions have nothing to
+  do there, and reviewing them just burns local-model calls and tends to provoke
+  dropped-protocol "no report" rows. Opt back in with `--include-docs`.
 - **Nudge-retry.** If a subagent finishes without ever calling `report`, it gets
-  one firm nudge to call the tool, then re-runs.
+  one firm nudge to call the tool, then re-runs within the same context.
+- **Fresh-context retry.** If a subagent still returns no usable answer (dropped
+  the protocol, or a transient error), it's retried from scratch — a new context
+  at a higher temperature, since at `temperature=0` a plain re-run would just
+  reproduce the same non-answer. Successful subagents never retry, so the extra
+  load lands only where a real code file got no review. Tune with `--retries`.
 - **Prose salvage.** If it still won't use the tool, tally scrapes a JSON
   findings list out of the model's prose (fenced ```json``` or bare array) so the
   work isn't lost.

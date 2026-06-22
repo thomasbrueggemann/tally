@@ -1,6 +1,6 @@
 """Offline tests for diff parsing and finding validation (no LLM / network)."""
 
-from tally.diff import LineKind, Side, parse_patch
+from tally.diff import LineKind, Side, is_code_file, parse_patch
 from tally.findings import Finding, coerce_findings, validate_and_dedupe
 
 PATCH = """\
@@ -107,3 +107,18 @@ def test_coerce_tolerates_loose_keys():
 def test_removed_only_file_not_reviewable():
     fd = parse_patch("gone.py", "removed", None)
     assert not fd.is_reviewable
+
+
+def test_is_code_file_skips_prose_and_locks():
+    # Code (and extensionless / config files) are reviewed.
+    assert is_code_file("src/app.py")
+    assert is_code_file("pkg/server.go")
+    assert is_code_file("Dockerfile")  # extensionless
+    assert is_code_file("ci/config.yaml")  # config is not skipped — bugs matter there
+    # Prose docs and dependency locks are not.
+    assert not is_code_file("README.md")
+    assert not is_code_file("openspec/changes/x/proposal.md")
+    assert not is_code_file("docs/guide.rst")
+    assert not is_code_file("poetry.lock")
+    assert not is_code_file("package-lock.json")
+    assert not is_code_file("some/Cargo.lock")

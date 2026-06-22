@@ -15,7 +15,7 @@ import pytest
 from tally.diff import parse_patch
 from tally.github import PRInfo, PRRef
 from tally.llmconfig import LLMConfig
-from tally.orchestrator import ReviewConfig, run_review
+from tally.orchestrator import ReviewConfig, build_chunks, run_review
 from tally.reviewers import DIMENSIONS_BY_KEY
 
 PATCH = """\
@@ -137,3 +137,205 @@ def test_full_pipeline_dry_run(mock_server, tmp_path):
     assert "divide" in f.body.lower()
     assert outcome.dropped == 1
     assert not outcome.errors
+
+
+# --- cross-file integration pass -------------------------------------------
+
+# lib.py renames parse_config -> load_config; app.py still calls the old name.
+LIB_PATCH = """\
+@@ -1,3 +1,3 @@
+ import os
+-def parse_config(path):
++def load_config(path):
+     return open(path).read()
+"""
+
+APP_PATCH = """\
+@@ -1,3 +1,4 @@
+ from lib import parse_config
++settings = parse_config("app.toml")
+ run()
+"""
+
+
+class _IntegrationHandler(_Handler):
+    """Reports a finding only when it sees the cross-file manifest, so the
+    per-chunk reviewers stay silent and the assertion isolates the integration
+    subagent."""
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", 0))
+        body = json.loads(self.rfile.read(length) or b"{}")
+        messages = body.get("messages", [])
+        text = json.dumps(messages)
+        if any(m.get("role") == "tool" for m in messages):
+            args = {"message": "done"}
+            name = "finish"
+        elif "CHANGE MANIFEST" in text:
+            name = "report"
+            args = {"findings": [{
+                "path": "app.py", "line": 2, "severity": "high",
+                "title": "Stale caller after rename",
+                "body": "parse_config was renamed to load_config but app.py still calls it.",
+            }]}
+        else:
+            name, args = "report", {"findings": []}  # per-chunk reviewers: nothing
+        tool_call = {"id": "c", "type": "function",
+                     "function": {"name": name, "arguments": json.dumps(args)}}
+        self._json({
+            "id": "chatcmpl-mock", "object": "chat.completion", "created": 0,
+            "model": body.get("model", "mock"),
+            "choices": [{"index": 0, "finish_reason": "tool_calls",
+                         "message": {"role": "assistant", "content": None, "tool_calls": [tool_call]}}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        })
+
+
+@pytest.fixture
+def integration_server():
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _IntegrationHandler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    yield f"http://127.0.0.1:{srv.server_address[1]}/v1"
+    srv.shutdown()
+
+
+def test_integration_pass_flags_cross_file_break(integration_server, tmp_path):
+    cfg = ReviewConfig(
+        llm=LLMConfig(model="openai/mock", base_url=integration_server, api_key="x", timeout=30, num_retries=0),
+        dimensions=[DIMENSIONS_BY_KEY["logical-bugs"]],
+        concurrency=1,  # the integration subagent must queue behind the others
+        max_iterations=6,
+        dry_run=True,
+    )
+    diffs = [parse_patch("lib.py", "modified", LIB_PATCH), parse_patch("app.py", "modified", APP_PATCH)]
+    info = PRInfo(
+        ref=PRRef("o", "r", 1), title="t", head_sha="deadbeef", head_ref="feature",
+        head_repo="o/r", base_ref="main", state="open", changed_files=2,
+    )
+    outcome = run_review(info, diffs, cfg, str(tmp_path))
+
+    assert not outcome.errors
+    integration = [f for f in outcome.posted if f.dimension == "integration"]
+    assert len(integration) == 1
+    f = integration[0]
+    assert f.path == "app.py" and f.line == 2
+    assert "parse_config" in f.body
+
+
+def test_integration_pass_can_be_disabled(integration_server, tmp_path):
+    cfg = ReviewConfig(
+        llm=LLMConfig(model="openai/mock", base_url=integration_server, api_key="x", timeout=30, num_retries=0),
+        dimensions=[DIMENSIONS_BY_KEY["logical-bugs"]],
+        concurrency=1,
+        max_iterations=6,
+        dry_run=True,
+        integration=False,
+    )
+    diffs = [parse_patch("lib.py", "modified", LIB_PATCH), parse_patch("app.py", "modified", APP_PATCH)]
+    info = PRInfo(
+        ref=PRRef("o", "r", 1), title="t", head_sha="deadbeef", head_ref="feature",
+        head_repo="o/r", base_ref="main", state="open", changed_files=2,
+    )
+    outcome = run_review(info, diffs, cfg, str(tmp_path))
+    assert not any(f.dimension == "integration" for f in outcome.posted)
+
+
+# --- retry on dropped protocol ---------------------------------------------
+
+def _staged_server(responses):
+    """A mock whose replies follow a fixed per-request script; after it's
+    exhausted it always returns `finish` so the agent loop terminates."""
+    turn = {"n": 0}
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def _json(self, obj):
+            data = json.dumps(obj).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self):
+            self._json({"data": [{"id": "mock"}]})
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length", 0))
+            self.rfile.read(n)
+            i = turn["n"]
+            turn["n"] += 1
+            spec = responses[i] if i < len(responses) else {"type": "tool", "name": "finish", "args": {"message": "done"}}
+            if spec["type"] == "text":
+                msg = {"role": "assistant", "content": spec["content"], "tool_calls": None}
+                fr = "stop"
+            else:
+                msg = {"role": "assistant", "content": None, "tool_calls": [
+                    {"id": f"c{i}", "type": "function",
+                     "function": {"name": spec["name"], "arguments": json.dumps(spec["args"])}}]}
+                fr = "tool_calls"
+            self._json({
+                "id": "m", "object": "chat.completion", "created": 0, "model": "mock",
+                "choices": [{"index": 0, "finish_reason": fr, "message": msg}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            })
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+# attempt 1 drops the protocol on both its turns; a fresh attempt 2 reports.
+_DROP_THEN_REPORT = [
+    {"type": "text", "content": "let me think out loud instead of using the tool"},
+    {"type": "text", "content": "still ignoring the tool after the nudge"},
+    {"type": "tool", "name": "report", "args": {"findings": [
+        {"path": "calc.py", "line": 3, "severity": "high", "title": "div by zero",
+         "body": "divide() does not guard b == 0"}]}},
+]
+
+
+def _solo_pr(server, retries, tmp_path):
+    cfg = ReviewConfig(
+        llm=LLMConfig(model="openai/mock", base_url=server, api_key="x", timeout=20, num_retries=0),
+        dimensions=[DIMENSIONS_BY_KEY["logical-bugs"]],
+        concurrency=1, max_iterations=6, retries=retries, dry_run=True,
+    )
+    fd = parse_patch("calc.py", "modified", PATCH)  # single file -> no integration pass
+    info = PRInfo(
+        ref=PRRef("o", "r", 1), title="t", head_sha="deadbeef", head_ref="feature",
+        head_repo="o/r", base_ref="main", state="open", changed_files=1,
+    )
+    return run_review(info, [fd], cfg, str(tmp_path))
+
+
+def test_retry_recovers_dropped_protocol(tmp_path):
+    srv = _staged_server(_DROP_THEN_REPORT)
+    try:
+        outcome = _solo_pr(f"http://127.0.0.1:{srv.server_address[1]}/v1", retries=1, tmp_path=tmp_path)
+    finally:
+        srv.shutdown()
+    assert [f.line for f in outcome.posted] == [3]  # second attempt's finding survived
+
+
+def test_no_retries_leaves_it_unrecovered(tmp_path):
+    srv = _staged_server(_DROP_THEN_REPORT)
+    try:
+        outcome = _solo_pr(f"http://127.0.0.1:{srv.server_address[1]}/v1", retries=0, tmp_path=tmp_path)
+    finally:
+        srv.shutdown()
+    assert outcome.posted == []  # one attempt, dropped protocol, nothing recovered
+
+
+def test_build_chunks_skips_docs_by_default():
+    code = parse_patch("app.py", "modified", PATCH)
+    doc = parse_patch("README.md", "modified", PATCH)
+
+    def reviewed_paths(**kw):
+        return {f.path for c in build_chunks([code, doc], **kw) for f in c.files}
+
+    assert reviewed_paths() == {"app.py"}  # README.md filtered out by default
+    assert reviewed_paths(skip_docs=False) == {"app.py", "README.md"}  # opted back in
