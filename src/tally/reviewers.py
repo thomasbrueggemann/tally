@@ -1,0 +1,102 @@
+"""Review dimensions and the (intentionally tiny) prompts that drive them.
+
+The system prompt is kept deliberately short so a small local model is not
+overloaded with instructions. Everything that varies per task — the focus and
+the diff — goes in the user message, and the report-back contract is the single
+tool the agent is given.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+# Short, generic, reusable across every subagent. Keeps each context lean.
+BASE_SYSTEM_PROMPT = (
+    "You are a careful code reviewer. You are given a diff from a pull request. "
+    "Find real, specific problems and report each one anchored to an exact line "
+    "number shown in the diff. Be terse and concrete. Do not invent issues; if "
+    "the code looks fine, report nothing. Always respond by calling a tool, "
+    "never with prose."
+)
+
+
+@dataclass(frozen=True)
+class Dimension:
+    key: str
+    title: str
+    focus: str  # one or two sentences telling the agent what to hunt for
+
+
+DIMENSIONS: list[Dimension] = [
+    Dimension(
+        key="logical-bugs",
+        title="Logical bugs",
+        focus=(
+            "Find logic errors: wrong conditions, off-by-one, null/None handling, "
+            "incorrect operators, broken control flow, mishandled edge cases, "
+            "race conditions, and incorrect error handling."
+        ),
+    ),
+    Dimension(
+        key="regressions",
+        title="Regressions",
+        focus=(
+            "Find changes that could break existing behavior: altered function "
+            "signatures or return types, removed/renamed symbols still used "
+            "elsewhere, changed defaults, and behavior that callers may rely on."
+        ),
+    ),
+    Dimension(
+        key="code-quality",
+        title="Code quality",
+        focus=(
+            "Find quality issues in the added code: unclear naming, dead code, "
+            "missing input validation, poor structure, magic values, and obvious "
+            "anti-patterns. Skip pure style nits a formatter would catch."
+        ),
+    ),
+    Dimension(
+        key="test-coverage",
+        title="Test coverage",
+        focus=(
+            "Identify new or changed logic that lacks test coverage. Point at the "
+            "specific untested branch, function, or edge case in the diff."
+        ),
+    ),
+    Dimension(
+        key="redundancy",
+        title="Redundancy",
+        focus=(
+            "Find duplicated or redundant code: logic that repeats something "
+            "already present, copy-paste blocks, and code that could reuse an "
+            "existing helper instead of reimplementing it."
+        ),
+    ),
+]
+
+DIMENSIONS_BY_KEY = {d.key: d for d in DIMENSIONS}
+
+
+def build_task_message(dimension: Dimension, annotated_diff: str, report_tool: str) -> str:
+    """The per-subagent user message: focus + reporting contract + the diff."""
+    return f"""\
+Review focus: {dimension.focus}
+
+The diff below shows one or more changed files. Each line is prefixed with a
+flag and its line number in the NEW file:
+  `+<n>` = added line   ` <n>` = unchanged context   `-` = removed line
+
+For every issue you find, record one finding with:
+  - path: the file path (shown in the `### path` header above each file)
+  - line: the exact NEW-file line number shown at the start of the line
+  - severity: one of critical | high | medium | low | nit
+  - title: a 3-8 word summary
+  - body: 1-3 sentences explaining the problem and the fix
+
+Only comment on lines that appear in the diff. Call the `{report_tool}` tool
+exactly once with all findings (an empty list if none), then call `finish`.
+Do not write any prose or explanation outside the tool call. Do not edit files.
+
+=== DIFF ===
+{annotated_diff}
+"""

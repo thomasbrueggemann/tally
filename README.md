@@ -1,0 +1,151 @@
+# tally
+
+**Local, multi-subagent code reviewer for GitHub pull requests.**
+
+`tally` takes a PR link, fans the diff out to a swarm of small, single-purpose
+review subagents (built on the [OpenHands SDK](https://docs.openhands.dev/sdk))
+driven entirely by a **locally hosted LLM** (MLX, LM Studio, Ollama, vLLM — any
+OpenAI-compatible endpoint), and posts their findings as **targeted inline
+comments** anchored to the exact lines of code on the PR.
+
+It is built around a few deliberate principles:
+
+- **Keep every context window small.** A plain-Python orchestrator does all the
+  deterministic work (fetching, diff parsing, validation, posting). The LLM is
+  only ever used inside narrow subagents, one per *(review dimension × file
+  group)*, each starting from an empty context and **reporting back** structured
+  findings through a single tool. Nothing accumulates a giant window.
+- **Tiny system prompt.** Local models are easily overloaded, so the system
+  prompt is three sentences; the per-task focus and the diff go in the user
+  message.
+- **Targeted, not generic.** Comments land on specific lines (`path:line`), not
+  as a wall-of-text review on the whole PR. Every finding is validated against
+  the actual diff before posting so GitHub never rejects the review.
+- **`gh` for everything GitHub.** All GitHub I/O goes through your local,
+  already-authenticated `gh` CLI — reading the PR, cloning the branch, and
+  posting the review. No tokens live in this code.
+- **Clone for better context.** The PR branch is cloned into a temp dir (cleaned
+  up afterwards) so subagents can read the surrounding code, not just the diff.
+
+## Review dimensions
+
+Each runs as its own independent subagent:
+
+| dimension | looks for |
+|---|---|
+| `logical-bugs` | wrong conditions, off-by-one, null handling, broken control flow, races |
+| `regressions` | changed signatures/returns, removed symbols, changed defaults |
+| `code-quality` | unclear naming, dead code, missing validation, anti-patterns |
+| `test-coverage` | new/changed logic with no test exercising it |
+| `redundancy` | duplicated logic, copy-paste, reinventing existing helpers |
+
+## Requirements
+
+- Python ≥ 3.11
+- [`gh`](https://cli.github.com/) installed and authenticated (`gh auth login`)
+  with `repo` scope (needed to post reviews).
+- A locally running LLM exposing an **OpenAI-compatible** API. For example MLX:
+
+  ```bash
+  pip install mlx-lm
+  mlx_lm.server --model mlx-community/Qwen2.5-Coder-32B-Instruct-4bit --port 8080
+  # serves http://localhost:8080/v1
+  ```
+
+## Install
+
+```bash
+python -m venv .venv && source .venv/bin/activate
+pip install -e .
+```
+
+## Usage
+
+```bash
+# Review a PR and post inline comments
+tally https://github.com/owner/repo/pull/123 \
+  --model mlx-community/Qwen2.5-Coder-32B-Instruct-4bit
+
+# See findings without posting anything
+tally owner/repo#123 --dry-run
+
+# Only some dimensions, more parallelism
+tally <PR> --dimensions logical-bugs,regressions --concurrency 6
+```
+
+### Configuration
+
+Flags override environment variables override defaults.
+
+| flag | env | default | meaning |
+|---|---|---|---|
+| `--model` | `TALLY_MODEL` / `LLM_MODEL` | `openai/local-model` | litellm model name (a bare name is auto-prefixed `openai/`) |
+| `--base-url` | `TALLY_BASE_URL` / `LLM_BASE_URL` | `http://localhost:8080/v1` | OpenAI-compatible endpoint |
+| `--api-key` | `TALLY_API_KEY` / `LLM_API_KEY` | `local` | usually ignored by local servers |
+| `--dimensions` | | all | comma-separated subset |
+| `--concurrency` | | `4` | max subagents running at once |
+| `--max-iterations` | | `8` | max agent steps per subagent |
+| `--max-comments` | | `50` | cap on inline comments posted |
+| `--min-severity` | | none | drop findings weaker than this (`critical`/`high`/`medium`/`low`/`nit`) |
+| `--no-native-tools` | | off | prompt-based tool calling for models without native tool support |
+| `--explore` | | off | give subagents a terminal to read the cloned worktree (clones the branch; can make small models wander) |
+| `--no-clone` | | off | never clone, even with `--explore` |
+| `--no-preflight` | | off | skip the local-model reachability check |
+| `--dry-run` | | off | print findings instead of posting |
+
+> **Tip:** if your local model doesn't reliably emit tool calls, pass
+> `--no-native-tools` so the SDK uses prompt-based tool calling.
+
+## Built for small / local models
+
+Local models love to drop the agentic protocol — answer in prose, wander off,
+or just stop. tally has explicit controls so a flaky 7B/8B model still produces
+useful, structured output:
+
+- **Minimal surface.** Each subagent gets exactly two tools (`report` + `finish`
+  — the `think` tool is removed) and a three-sentence prompt that says *always
+  act via a tool, never prose*. Fewer ways to stall instead of acting.
+- **Diff-only by default.** Code exploration via a terminal is opt-in
+  (`--explore`); the default keeps the model on a short, bounded path.
+- **Nudge-retry.** If a subagent finishes without ever calling `report`, it gets
+  one firm nudge to call the tool, then re-runs.
+- **Prose salvage.** If it still won't use the tool, tally scrapes a JSON
+  findings list out of the model's prose (fenced ```json``` or bare array) so the
+  work isn't lost.
+- **Honest status.** The live table distinguishes `done`, `clean` (reported no
+  issues), `no report` (model dropped the task), and `failed` (error) — so you
+  can see *which* quirk hit, not just "0 findings".
+- **Line-number guardrails.** Findings off the diff are dropped; near-misses
+  snap to the nearest changed line; duplicates on the same line merge.
+- **Loose-JSON tolerance.** `line`/`lineno`/`line_number`, `body`/`comment`/
+  `message`, a single dict instead of a list — all normalized.
+- **Fail fast.** A preflight does a 1-token completion before fanning out, so a
+  down server, a bad API key, or an unknown model name gives one clear,
+  actionable error instead of N failed subagent calls.
+- **Noise control.** `--min-severity` drops low-value nits; `temperature=0` for
+  determinism.
+
+## How it works
+
+```
+PR url ──▶ gh: fetch PR + per-file patches ──▶ parse unified diff
+                                                     │
+                       preflight local model · (--explore: clone branch via gh)
+                                                     │
+        ┌───────────────── fan out: dimension × file-group ─────────────────┐
+        │  subagent (tiny prompt, report+finish tools, fresh context)       │
+        │  reads annotated diff → report tool → findings                    │
+        │     ↳ no tool call? nudge once, then salvage findings from prose   │
+        └───────────────────────────────────────────────────────────────────┘
+                                                     │
+        validate every finding against the diff · snap near-misses · dedupe
+                                                     │
+                 gh: POST one PR review with all inline comments
+```
+
+## Development
+
+```bash
+pip install pytest
+pytest            # offline unit tests for diff parsing + finding validation
+```
