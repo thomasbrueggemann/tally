@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import shutil
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 
@@ -438,8 +439,35 @@ def run_review_with_tui(
 
     review = _Review(board, jobs, integration_tid, manifest, cfg, workspace, info, file_map)
 
+    # Flag to signal that all initial subagents have completed (manual retries
+    # may still be in flight, but the initial batch is done).
+    all_initial_done = threading.Event()
+    final_result: ReviewOutcome | None = None
+
+    def _check_completion() -> None:
+        """Periodically check if all initial tasks are in a terminal state.
+        When they are, finalize and post the review immediately."""
+        nonlocal final_result
+        while not all_initial_done.is_set():
+            with board._lock:
+                if not board.rows:
+                    continue
+                all_terminal = all(
+                    row.state in _DONE_STATES for row in board.rows.values()
+                )
+                if all_terminal:
+                    all_initial_done.set()
+                    # Finalize and post the review now, don't wait for user quit
+                    final_result = review.finalize()
+                    break
+            time.sleep(0.5)  # Check every 500ms
+
     t = threading.Thread(target=review.run_all, daemon=True)
     t.start()
+
+    # Start a watcher thread that posts the review as soon as all subagents are done
+    completion_thread = threading.Thread(target=_check_completion, daemon=True)
+    completion_thread.start()
 
     app = TallyApp(
         board=board,
@@ -449,11 +477,13 @@ def run_review_with_tui(
     )
     app.run()
 
-    # Posting is deferred until the user quits so any manual retries (the `r`
-    # key) are reflected in what gets posted. Wait for the initial batch and any
-    # in-flight retry to settle first.
+    # Wait for the initial batch to complete and post.
+    # Manual retries (the `r` key) can still happen after posting, but the
+    # initial review is already submitted to GitHub.
+    all_initial_done.wait(timeout=60)  # Wait up to 60s for completion
     t.join(timeout=10)
-    return review.finalize()
+    # Return the result from the watcher thread if it posted, otherwise finalize again
+    return final_result if final_result is not None else review.finalize()
 
 
 def _print_no_chunks(file_diffs: list[FileDiff], cfg: ReviewConfig) -> None:
