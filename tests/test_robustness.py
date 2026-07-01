@@ -7,6 +7,7 @@ flaky local model from silently producing nothing.
 
 import json
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -331,3 +332,92 @@ def test_build_honors_temperature_override():
     cfg = LLMConfig(model="openai/mock", temperature=0.0)
     assert cfg.build("u").temperature == 0.0
     assert cfg.build("u", temperature=0.4).temperature == 0.4
+
+
+# --------------------------------------------------------------------------- #
+# Manual retry (the TUI `r` key drives _Review.rerun)
+# --------------------------------------------------------------------------- #
+def _make_review(monkeypatch, run_subagent_stub, *, retries=1):
+    import types
+
+    from tally import orchestrator
+    from tally.orchestrator import Chunk, ReviewConfig, _Review
+    from tally.ui import StatusBoard
+
+    monkeypatch.setattr(orchestrator, "run_subagent", run_subagent_stub)
+
+    dim = DIMENSIONS_BY_KEY["logical-bugs"]
+    chunk = Chunk(files=[types.SimpleNamespace(path="a.py")], annotated="diff", scope="a.py")
+    tid = "logical-bugs#0"
+    board = StatusBoard()
+    board.add(tid, dim.title, chunk.scope)
+    cfg = ReviewConfig(llm=LLMConfig(model="openai/mock"), retries=retries,
+                       concurrency=1, dry_run=True)
+    review = _Review(board, [(tid, dim, chunk)], None, None, cfg, "/tmp", None, {})
+    return review, board, tid
+
+
+def _wait_idle(review, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with review._lock:
+            if not review._active:
+                return
+        time.sleep(0.01)
+    raise AssertionError("rerun thread did not finish")
+
+
+def test_manual_rerun_replaces_no_report_result(monkeypatch):
+    from tally.subagent import SubagentResult
+
+    calls = {"n": 0}
+
+    def stub(**kw):
+        calls["n"] += 1
+        if calls["n"] == 1:  # initial batch: model dropped the protocol
+            return SubagentResult(reported=False, findings=[], steps=3)
+        return SubagentResult(reported=True, steps=4,  # manual retry finds something
+                              findings=[Finding("logical-bugs", "a.py", 3, "bug")])
+
+    review, board, tid = _make_review(monkeypatch, stub, retries=0)
+
+    review.run_all()
+    assert board.rows[tid].state == "noreport"
+    assert review.results[tid] == []
+
+    assert review.rerun(tid) is True
+    _wait_idle(review)
+    assert board.rows[tid].state == "done"
+    assert [f.line for f in review.results[tid]] == [3]
+
+
+def test_rerun_refused_for_unknown_or_unfinished(monkeypatch):
+    from tally.subagent import SubagentResult
+
+    def stub(**kw):
+        return SubagentResult(reported=True, findings=[])
+
+    review, board, tid = _make_review(monkeypatch, stub)
+
+    # Never-run task is still "pending" -> not a finished state -> refused.
+    assert review.rerun(tid) is False
+    # Unknown task id -> refused.
+    assert review.rerun("no-such#9") is False
+
+
+def test_reset_for_rerun_clears_state():
+    from tally.ui import StatusBoard, StepRecord
+
+    board = StatusBoard()
+    board.add("t#0", "Bugs", "a.py")
+    board.update("t#0", state="running")
+    board.bump_step("t#0")
+    board.append_step("t#0", StepRecord("message", "thinking", "hi"))
+    board.update("t#0", state="noreport", findings=0, note="no report after 2 tries")
+
+    board.reset_for_rerun("t#0")
+    row = board.rows["t#0"]
+    assert row.state == "pending"
+    assert row.steps == 0 and row.findings == 0
+    assert row.started_at is None and row.ended_at is None
+    assert board.get_steps("t#0") == []
