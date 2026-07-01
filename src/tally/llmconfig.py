@@ -50,7 +50,7 @@ def _preflight_reason(e: Exception, cfg: "LLMConfig") -> str:
 @dataclass
 class LLMConfig:
     model: str = "openai/local-model"
-    base_url: str = "http://localhost:8080/v1"
+    base_url: str = "http://localhost:8000/v1"
     api_key: str = "local"
     native_tool_calling: bool = True
     temperature: float = 0.0

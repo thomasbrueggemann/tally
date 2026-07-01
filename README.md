@@ -57,8 +57,8 @@ tiny even on a big PR, so it still runs on a small local model.
 
   ```bash
   pip install mlx-lm
-  mlx_lm.server --model mlx-community/Qwen2.5-Coder-32B-Instruct-4bit --port 8080
-  # serves http://localhost:8080/v1
+  mlx_lm.server --model mlx-community/Qwen2.5-Coder-32B-Instruct-4bit --port 8000
+  # serves http://localhost:8000/v1
   ```
 
 ## Install
@@ -103,7 +103,7 @@ Flags override environment variables override defaults.
 | flag | env | default | meaning |
 |---|---|---|---|
 | `--model` | `TALLY_MODEL` / `LLM_MODEL` | `openai/local-model` | litellm model name (a bare name is auto-prefixed `openai/`) |
-| `--base-url` | `TALLY_BASE_URL` / `LLM_BASE_URL` | `http://localhost:8080/v1` | OpenAI-compatible endpoint |
+| `--base-url` | `TALLY_BASE_URL` / `LLM_BASE_URL` | `http://localhost:8000/v1` | OpenAI-compatible endpoint |
 | `--api-key` | `TALLY_API_KEY` / `LLM_API_KEY` | `local` | usually ignored by local servers |
 | `--dimensions` | | all | comma-separated subset |
 | `--concurrency` | | `2` | max subagents hitting the local model at once; the rest queue. `1` = strictly serial (safest for a single local model); raise only for batching backends like vLLM |

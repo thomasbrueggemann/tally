@@ -17,11 +17,13 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from dataclasses import dataclass, field
 from typing import NamedTuple
 
-from rich.console import Console
+from rich.console import Console, Group
 from rich.live import Live
+from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 from textual.app import App, ComposeResult
@@ -44,6 +46,39 @@ _STATE_LABEL = {
 }
 _DONE_STATES = {"done", "empty", "noreport", "failed"}
 
+# Severity → accent colour, used when listing report() findings.
+_SEV_STYLE = {
+    "critical": "bold red",
+    "high": "red",
+    "medium": "yellow",
+    "low": "cyan",
+    "nit": "dim",
+}
+
+
+def _fmt_elapsed(seconds: float | None) -> str:
+    """Format a monotonic-clock duration as ``M:SS`` (``H:MM:SS`` past an hour)."""
+    if seconds is None or seconds < 0:
+        return ""
+    total = int(seconds)
+    m, s = divmod(total, 60)
+    if m >= 60:
+        h, m = divmod(m, 60)
+        return f"{h}:{m:02d}:{s:02d}"
+    return f"{m}:{s:02d}"
+
+
+def _progress_bar(done: int, total: int, width: int = 34) -> Text:
+    """A unicode fill bar. Green once everything is finished, else cyan."""
+    if total <= 0:
+        return Text("░" * width, style="dim")
+    filled = round(width * done / total)
+    filled = max(0, min(width, filled))
+    style = "green" if done >= total else "cyan"
+    bar = Text()
+    bar.append("█" * filled, style=style)
+    bar.append("░" * (width - filled), style="grey37")
+    return bar
 
 
 # ── Data structures ────────────────────────────────────────────────────────────
@@ -66,6 +101,15 @@ class TaskRow:
     steps: int = 0
     findings: int = 0
     note: str = ""
+    started_at: float | None = None  # monotonic clock, stamped on first "running"
+    ended_at: float | None = None    # monotonic clock, stamped on first terminal state
+
+    def elapsed(self) -> str:
+        """``M:SS`` wall time from first-running to done (or now, if still running)."""
+        if self.started_at is None:
+            return ""
+        end = self.ended_at if self.ended_at is not None else time.monotonic()
+        return _fmt_elapsed(end - self.started_at)
 
 
 @dataclass
@@ -86,6 +130,28 @@ class StatusBoard:
                 return
             for k, v in kw.items():
                 setattr(row, k, v)
+            # Derive per-task timing from state transitions so the orchestrator
+            # doesn't have to thread timestamps through every update() call.
+            new_state = kw.get("state")
+            if new_state == "running" and row.started_at is None:
+                row.started_at = time.monotonic()
+            elif new_state in _DONE_STATES and row.ended_at is None:
+                row.ended_at = time.monotonic()
+
+    def reset_for_rerun(self, task_id: str) -> None:
+        """Clear a finished task's state and step log so a manual retry starts
+        from a clean slate — fresh transcript, fresh timing, back in the queue."""
+        with self._lock:
+            row = self.rows.get(task_id)
+            if row is None:
+                return
+            row.state = "pending"
+            row.steps = 0
+            row.findings = 0
+            row.note = "queued for retry"
+            row.started_at = None
+            row.ended_at = None
+            self._step_log[task_id] = []
 
     def bump_step(self, task_id: str) -> None:
         """Increment the raw event counter shown in the overview."""
@@ -211,12 +277,106 @@ def extract_step_record(event) -> StepRecord | None:
     return None  # unknown event type — skip
 
 
+# ── Summary banner ─────────────────────────────────────────────────────────────
+
+class SummaryBar(Widget):
+    """A fixed-height overview banner: PR, live progress bar and state tally."""
+
+    DEFAULT_CSS = """
+    SummaryBar {
+        height: 6;
+        padding: 0 1;
+    }
+    """
+
+    def __init__(self, board: StatusBoard, pr_slug: str = "", pr_subject: str = "") -> None:
+        super().__init__()
+        self._board = board
+        self._pr_slug = pr_slug
+        self._pr_subject = pr_subject
+
+    def on_mount(self) -> None:
+        self.set_interval(1 / 8, self.refresh)
+
+    def render(self) -> Panel:
+        rows = self._board.snapshot()
+        total = len(rows)
+        running = sum(1 for r in rows if r.state == "running")
+        queued = sum(1 for r in rows if r.state == "pending")
+        terminal = sum(1 for r in rows if r.state in _DONE_STATES)
+        failed = sum(1 for r in rows if r.state == "failed")
+        findings = sum(r.findings for r in rows if r.state in _DONE_STATES)
+
+        title = Text()
+        title.append(self._pr_slug or "—", style="bold")
+        if self._pr_subject:
+            title.append("  ·  ", style="dim")
+            title.append(self._pr_subject, style="italic")
+
+        progress = Text.assemble(_progress_bar(terminal, total), ("  ", ""))
+        progress.append(f"{terminal}/{total} subagents", style="bold")
+        if findings:
+            noun = "finding" if findings == 1 else "findings"
+            progress.append("  ·  ", style="dim")
+            progress.append(f"{findings} {noun}", style="magenta")
+
+        tally = Text()
+        tally.append(f"● {running} running", style="yellow")
+        tally.append("     ")
+        tally.append(f"· {queued} queued", style="dim")
+        tally.append("     ")
+        tally.append(f"✓ {terminal - failed} done", style="green")
+        if failed:
+            tally.append("     ")
+            tally.append(f"✗ {failed} failed", style="red")
+
+        body = Group(title, Text(""), progress, tally)
+        return Panel(
+            body,
+            title="tally · local PR review",
+            title_align="left",
+            border_style="cyan",
+            padding=(0, 1),
+        )
+
+
 # ── Overview widget ────────────────────────────────────────────────────────────
 
 class _TaskEntry(NamedTuple):
     is_header: bool
     task_id: str | None  # None for section headers
-    header_label: str    # only used when is_header=True
+    header_label: str    # "" acts as a blank spacer row
+
+
+def _row_status(row: "TaskRow") -> Text:
+    """A single concise, coloured status cell for one task in the overview."""
+    st = row.state
+    if st == "running":
+        t = Text(f"step {row.steps}", style="yellow")
+        if row.note:
+            t.append(f"  ·  {row.note}", style="dim")
+        return t
+    if st == "pending":
+        return Text("")
+    if st == "failed":
+        t = Text("failed", style="red")
+        if row.note:
+            t.append(f"  ·  {row.note}", style="dim")
+        return t
+    if row.findings:
+        noun = "finding" if row.findings == 1 else "findings"
+        t = Text(f"{row.findings} {noun}", style="green")
+        if row.note:
+            t.append(f"  ·  {row.note}", style="dim")
+        return t
+    if st == "empty":
+        return Text("clean", style="green")
+    if st == "noreport":
+        t = Text("no report", style="yellow")
+        if row.note:
+            t.append(f"  ·  {row.note}", style="dim")
+        return t
+    return Text(row.note, style="dim")
 
 
 class OverviewWidget(Widget, can_focus=True):
@@ -254,7 +414,9 @@ class OverviewWidget(Widget, can_focus=True):
         for label, group in [("Running", running), ("Queued", queued), ("Completed", done)]:
             if not group:
                 continue
-            entries.append(_TaskEntry(True, None, f"{label} ({len(group)})"))
+            if entries:  # blank spacer above every section after the first
+                entries.append(_TaskEntry(True, None, ""))
+            entries.append(_TaskEntry(True, None, label.upper()))
             for r in group:
                 entries.append(_TaskEntry(False, r.task_id, ""))
                 selectable.append(r.task_id)
@@ -272,20 +434,21 @@ class OverviewWidget(Widget, can_focus=True):
             box=None,
             padding=(0, 1),
             expand=True,
+            caption_style="dim",
         )
-        table.add_column(width=2, no_wrap=True)  # icon
-        table.add_column(no_wrap=True)            # dimension
-        table.add_column()                         # scope
-        table.add_column(justify="right", no_wrap=True)  # steps
-        table.add_column(justify="right", no_wrap=True)  # findings
-        table.add_column(style="dim")              # note
+        table.add_column(width=4, no_wrap=True)                    # cursor + icon
+        table.add_column(no_wrap=True)                             # dimension
+        table.add_column(no_wrap=True, overflow="ellipsis")       # scope
+        table.add_column(no_wrap=True, overflow="ellipsis")       # status
+        table.add_column(justify="right", width=7, no_wrap=True)  # elapsed
 
         for entry in self._entries:
             if entry.is_header:
-                table.add_row(
-                    "", Text(entry.header_label, style="bold dim"),
-                    "", "", "", "",
-                )
+                if not entry.header_label:
+                    table.add_row("", "", "", "", "")  # spacer
+                else:
+                    table.add_row("", Text(entry.header_label, style="bold dim"),
+                                  "", "", "")
                 continue
 
             row = rows_by_id.get(entry.task_id or "")
@@ -295,28 +458,19 @@ class OverviewWidget(Widget, can_focus=True):
             icon, _, style = _STATE_LABEL.get(row.state, ("·", row.state, "white"))
             is_selected = row.task_id == self._selected_id
             row_style = "reverse" if is_selected else ""
-
-            findings_str = str(row.findings) if row.state in _DONE_STATES else ""
             cursor = "▶ " if is_selected else "  "
 
             table.add_row(
                 Text(cursor + icon, style=style),
-                row.dimension,
-                row.scope,
-                str(row.steps) if row.steps else "",
-                findings_str,
-                row.note,
+                Text(row.dimension, style="bold" if is_selected else "cyan"),
+                Text(row.scope, style="" if is_selected else "dim"),
+                _row_status(row),
+                Text(row.elapsed(), style="dim"),
                 style=row_style,
             )
 
-        total = len(self._selectable)
-        done_count = sum(1 for tid in self._selectable
-                         if rows_by_id.get(tid, TaskRow("", "", "")).state in _DONE_STATES)
-        if total:
-            table.caption = (
-                f"{done_count}/{total} done  ·  "
-                "↑↓ / j k navigate  ·  Enter / → step in  ·  q quit"
-            )
+        if self._selectable:
+            table.caption = "↑↓ / j k  navigate      ↵  open session      r  retry      q  quit"
         return table
 
     def on_key(self, event) -> None:
@@ -344,22 +498,75 @@ class OverviewWidget(Widget, can_focus=True):
 
 # ── Detail screen ──────────────────────────────────────────────────────────────
 
+class SessionHeader(Widget):
+    """The card at the top of a session: dimension · scope, state, elapsed."""
+
+    def __init__(self, board: StatusBoard, task_id: str) -> None:
+        super().__init__()
+        self._board = board
+        self._task_id = task_id
+
+    def on_mount(self) -> None:
+        self.set_interval(1 / 8, self.refresh)
+
+    def render(self) -> Panel:
+        with self._board._lock:
+            row = self._board.rows.get(self._task_id)
+        if row is None:
+            return Panel(Text("…"), border_style="cyan", padding=(0, 1))
+
+        icon, label, style = _STATE_LABEL.get(row.state, ("·", row.state, "white"))
+        grid = Table.grid(expand=True)
+        grid.add_column(justify="left", ratio=1)
+        grid.add_column(justify="right", no_wrap=True)
+
+        left = Text(f"{icon} {label}", style=style)
+        right = Text()
+        if row.state in _DONE_STATES and row.state not in ("failed", "noreport"):
+            noun = "finding" if row.findings == 1 else "findings"
+            right.append(f"{row.findings} {noun}", style="dim")
+            right.append("   ·   ", style="dim")
+        right.append(f"{row.steps} steps", style="dim")
+        el = row.elapsed()
+        if el:
+            right.append("   ·   ", style="dim")
+            right.append(f"elapsed {el}", style="dim")
+        grid.add_row(left, right)
+
+        border = {
+            "done": "green", "empty": "green",
+            "failed": "red", "noreport": "yellow",
+        }.get(row.state, "cyan")
+        return Panel(
+            grid,
+            title=f"{row.dimension} · {row.scope}",
+            title_align="left",
+            border_style=border,
+            padding=(0, 1),
+        )
+
+
 class DetailScreen(Screen):
-    """Full-screen step-by-step trace for one subagent. Esc goes back."""
+    """Full-screen session transcript for one subagent. Esc goes back."""
 
     BINDINGS = [
         Binding("escape", "pop_screen", "Back"),
         Binding("left", "pop_screen", ""),
+        Binding("r", "rerun", "Retry"),
     ]
 
     DEFAULT_CSS = """
     DetailScreen {
         layers: base;
     }
+    SessionHeader {
+        height: 3;
+        padding: 0 1;
+    }
     RichLog {
         height: 1fr;
         border: none;
-        padding: 0 1;
+        padding: 1 1;
     }
     """
 
@@ -368,15 +575,14 @@ class DetailScreen(Screen):
         self._task_id = task_id
         self._board = board
         self._shown = 0
+        self._summary_written = False
 
     def compose(self) -> ComposeResult:
-        yield Header(show_clock=False)
+        yield SessionHeader(self._board, self._task_id)
         yield RichLog(id="steplog", markup=False, highlight=False, wrap=True)
         yield Footer()
 
     def on_mount(self) -> None:
-        self._update_title()
-        self._flush_header()
         self._flush_steps()
         self.set_interval(1 / 8, self._tick)
 
@@ -384,52 +590,83 @@ class DetailScreen(Screen):
         with self._board._lock:
             return self._board.rows.get(self._task_id)
 
-    def _update_title(self) -> None:
-        row = self._task_row()
-        if row:
-            self.title = f"{row.dimension} · {row.scope}"
-            icon, _, style = _STATE_LABEL.get(row.state, ("·", row.state, "dim"))
-            self.sub_title = f"{icon} {row.state}  ·  step {row.steps}"
-
-    def _flush_header(self) -> None:
-        pass  # Textual Header widget shows title/subtitle; no extra header needed
-
     def _flush_steps(self) -> None:
         steps = self._board.get_steps(self._task_id)
         log: RichLog = self.query_one("#steplog")  # type: ignore
+        if len(steps) < self._shown:
+            # The step log shrank — the task was reset for a manual retry.
+            # Wipe the transcript and re-render the fresh run from the top.
+            log.clear()
+            self._shown = 0
+            self._summary_written = False
         for step in steps[self._shown:]:
             _write_step(log, step)
         self._shown = len(steps)
 
+    def _maybe_write_summary(self) -> None:
+        """Once the task reaches a terminal state, append a closing summary."""
+        if self._summary_written:
+            return
+        row = self._task_row()
+        if row is None or row.state not in _DONE_STATES:
+            return
+        log: RichLog = self.query_one("#steplog")  # type: ignore
+        icon, label, style = _STATE_LABEL.get(row.state, ("·", row.state, "white"))
+        log.write(Text("  " + "─" * 60, style="grey37"))
+        summ = Text("  ")
+        summ.append(f"{icon} {label}", style=style)
+        if row.state not in ("failed", "noreport"):
+            noun = "finding" if row.findings == 1 else "findings"
+            summ.append(f"   ·   {row.findings} {noun}", style="dim")
+        summ.append(f"   ·   {row.steps} steps", style="dim")
+        el = row.elapsed()
+        if el:
+            summ.append(f"   ·   {el}", style="dim")
+        log.write(summ)
+        self._summary_written = True
+
     def _tick(self) -> None:
-        self._update_title()
         self._flush_steps()
+        self._maybe_write_summary()
 
     def action_pop_screen(self) -> None:
         self.app.pop_screen()
 
+    def action_rerun(self) -> None:
+        self.app.rerun_task(self._task_id)  # type: ignore[attr-defined]
+
+
+def _oneline(text: str) -> str:
+    """Collapse whitespace so an observation stays on a single tidy line."""
+    return " ".join(text.split())
+
 
 def _write_step(log: RichLog, step: StepRecord) -> None:
-    """Render one agent turn in Claude Code CLI style."""
+    """Render one agent turn as a transcript entry."""
     if step.kind == "action":
         if step.content.strip():
             _write_thought(log, step.content)
-        summary, detail_lines = _format_tool_call(step.label, step.detail)
-        log.write(Text.assemble(("  ⌐ ", "bold white"), (summary, "white")))
+        arg_text, detail_lines = _format_tool_call(step.label, step.detail)
+        header = Text("     ⌐  ", style="cyan")
+        header.append(step.label, style="bold")
+        if arg_text:
+            header.append("  ")
+            header.append(arg_text, style="dim")
+        log.write(header)
         for line in detail_lines:
-            log.write(Text(f"      {line}", style="dim"))
+            log.write(line)
 
     elif step.kind == "observation":
-        text = step.content.strip()
+        text = _oneline(step.content)
         if text:
-            log.write(Text.assemble(("  ✓ ", "bold green"), (text, "dim")))
+            log.write(Text.assemble(("        ✓  ", "green"), (text[:200], "dim")))
 
     elif step.kind == "message":
         if step.content.strip():
             _write_thought(log, step.content)
 
     elif step.kind == "error":
-        log.write(Text.assemble(("  ✗ ", "bold red"), (step.content[:300], "red")))
+        log.write(Text.assemble(("     ✗  ", "bold red"), (step.content[:300], "red")))
 
     log.write(Text(""))  # blank line between turns
 
@@ -439,18 +676,22 @@ def _write_thought(log: RichLog, text: str) -> None:
     lines = text.strip().splitlines()
     if not lines:
         return
-    log.write(Text.assemble(("● ", "bold white"), (lines[0][:200], "white")))
+    log.write(Text.assemble(("  ●  ", "bold white"), (lines[0][:200], "white")))
     for line in lines[1:25]:
         if line.strip():
-            log.write(Text(f"  {line[:200]}", style="white"))
+            log.write(Text(f"     {line[:200]}", style="white"))
     if len(lines) > 25:
-        log.write(Text(f"  … (+{len(lines) - 25} lines)", style="dim"))
+        log.write(Text(f"     … (+{len(lines) - 25} lines)", style="dim"))
 
 
-def _format_tool_call(label: str, detail: str) -> tuple[str, list[str]]:
-    """Return (summary_header, detail_lines) for a tool call display."""
+def _format_tool_call(label: str, detail: str) -> tuple[str, list[Text]]:
+    """Return (inline_args, detail_lines) for a tool call display.
+
+    ``inline_args`` renders dim after the bold tool name; ``detail_lines`` are
+    pre-indented rich Text rows (used for the ``report`` finding list).
+    """
     if not detail.strip() or label in ("finish",):
-        return f"{label}()", []
+        return "", []
     try:
         data = json.loads(detail)
 
@@ -460,27 +701,32 @@ def _format_tool_call(label: str, detail: str) -> tuple[str, list[str]]:
                 findings = [findings]
             n = len(findings)
             if n == 0:
-                return "report(no findings)", []
+                return "no findings", []
             noun = "finding" if n == 1 else "findings"
-            lines: list[str] = []
+            lines: list[Text] = []
             for f in findings[:8]:
                 path = f.get("path", "?")
                 line_no = f.get("line", "?")
-                sev = f.get("severity", "")
-                title = (f.get("title") or f.get("body", ""))[:60]
-                sev_tag = f"[{sev}]  " if sev else ""
-                lines.append(f"{path}:{line_no}  {sev_tag}{title}")
+                sev = (f.get("severity") or "").lower()
+                title = (f.get("title") or f.get("body", "")).strip()[:60]
+                row = Text("        ")
+                row.append(f"{path}:{line_no}", style="cyan")
+                row.append("   ")
+                if sev:
+                    row.append(f"{sev:<8} ", style=_SEV_STYLE.get(sev, "dim"))
+                row.append(title, style="white")
+                lines.append(row)
             if n > 8:
-                lines.append(f"… +{n - 8} more")
-            return f"report({n} {noun})", lines
+                lines.append(Text(f"        … +{n - 8} more", style="dim"))
+            return f"{n} {noun}", lines
 
-        # Generic: show first few keys inline
+        # Generic: show first few key: value pairs inline.
         keys = [k for k in data if data[k] not in (None, [], {})][:3]
         args = ", ".join(f"{k}: {json.dumps(data[k])[:40]}" for k in keys)
-        return f"{label}({args})" if args else f"{label}()", []
+        return args, []
 
     except Exception:
-        return f"{label}(…)", []
+        return "…", []
 
 
 # ── Main app ───────────────────────────────────────────────────────────────────
@@ -494,25 +740,60 @@ class TallyApp(App):
     Screen {
         layers: base overlay;
     }
+    SummaryBar {
+        height: 6;
+    }
     OverviewWidget {
         height: 1fr;
     }
     """
 
     BINDINGS = [
+        Binding("r", "rerun", "Retry"),
         Binding("q", "quit", "Quit"),
     ]
 
-    def __init__(self, board: StatusBoard, pr_title: str = "") -> None:
+    def __init__(
+        self,
+        board: StatusBoard,
+        pr_title: str = "",
+        pr_subject: str = "",
+        controller=None,
+    ) -> None:
         super().__init__()
         self._board = board
         self._pr_title = pr_title
+        self._pr_subject = pr_subject
+        self._controller = controller  # exposes .rerun(tid) -> bool; may be None
 
     def compose(self) -> ComposeResult:
-        yield Header()
+        yield Header(show_clock=True)
+        yield SummaryBar(self._board, self._pr_title, self._pr_subject)
         yield OverviewWidget(self._board)
         yield Footer()
 
     def on_mount(self) -> None:
         self.sub_title = self._pr_title
         self.query_one(OverviewWidget).focus()
+
+    def action_rerun(self) -> None:
+        """Retry the task selected in the overview (bound to `r`)."""
+        tid = self.query_one(OverviewWidget)._selected_id
+        if tid:
+            self.rerun_task(tid)
+
+    def rerun_task(self, tid: str | None) -> None:
+        """Kick a fresh attempt for one subagent. Only finished tasks can be
+        retried; the controller refuses (and we say so) otherwise."""
+        if not tid:
+            return
+        if self._controller is None:
+            self.notify("Retry unavailable in this view.", severity="warning")
+            return
+        row = self._board.rows.get(tid)
+        label = f"{row.dimension} · {row.scope}" if row else tid
+        if self._controller.rerun(tid):
+            self.notify(f"Retrying {label}…")
+        else:
+            self.notify("Can't retry — still running or not yet finished.",
+                        severity="warning")

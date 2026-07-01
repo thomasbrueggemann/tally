@@ -20,7 +20,7 @@ from .llmconfig import LLMConfig
 from .manifest import build_change_manifest, has_cross_file_signal, render_manifest
 from .reviewers import COMBINED, DIMENSIONS, INTEGRATION, Dimension, build_combined_task_message, build_integration_message
 from .subagent import run_subagent
-from .ui import StatusBoard, TallyApp, console, extract_step_record, live
+from .ui import _DONE_STATES, StatusBoard, TallyApp, console, extract_step_record, live
 
 
 @dataclass
@@ -82,7 +82,7 @@ class ReviewConfig:
     # time-slices every request, blows past the per-call timeout, and triggers
     # retries that pile on more load. Prefer slower-but-precise over starving it.
     concurrency: int = 2
-    max_iterations: int = 8
+    max_iterations: int = 20
     use_terminal: bool = False
     max_comments: int = 50
     min_severity: str | None = None
@@ -95,7 +95,7 @@ class ReviewConfig:
     # protocol, or a transient error) — each retry is a fresh context at a higher
     # temperature. Successful subagents never retry, so load only grows where a
     # real file got no review.
-    retries: int = 1
+    retries: int = 5
     # Review prose/lock files too (off by default; they're low-value for the
     # code-bug dimensions and burn local-model calls).
     review_docs: bool = False
@@ -185,6 +185,212 @@ def _setup_review(
     return jobs, integration_tid, manifest, file_map
 
 
+class _Review:
+    """Owns the subagent jobs, shared results, and the board for one review.
+
+    ``run_all`` executes every job once (with the configured auto-retries) via a
+    thread pool. ``rerun`` re-runs a single *finished* job on demand — the TUI's
+    manual-retry key — on its own thread, starting warm. ``finalize`` validates,
+    dedupes, filters, and posts; it is called once, after ``run_all`` (plain
+    path) or after the user quits the TUI (interactive path), so any manual
+    reruns are reflected in what gets posted.
+    """
+
+    def __init__(
+        self,
+        board: StatusBoard,
+        jobs: list[tuple[str, "Dimension", "Chunk"]],
+        integration_tid: str | None,
+        manifest,
+        cfg: ReviewConfig,
+        workspace: str,
+        info: "github.PRInfo",
+        file_map: dict,
+    ) -> None:
+        self.board = board
+        self.jobs = jobs
+        self.integration_tid = integration_tid
+        self.manifest = manifest
+        self.cfg = cfg
+        self.workspace = workspace
+        self.info = info
+        self.file_map = file_map
+        self.results: dict[str, list[Finding]] = {}
+        self.tid_errors: dict[str, str] = {}  # per-task error, overwritten on rerun
+        self.errors: list[str] = []  # global errors (worker crash, posting)
+        self._lock = threading.Lock()
+        self._active: set[str] = set()  # tids currently (re)running
+        self._dims: dict[str, tuple[Dimension, Chunk]] = {
+            tid: (dim, chunk) for tid, dim, chunk in jobs
+        }
+
+    # ── board / result recording ───────────────────────────────────────────
+    def _record(self, tid: str, res, attempts: int) -> None:
+        tries = f" · {attempts} tries" if attempts > 1 else ""
+        if res.error:
+            self.board.update(tid, state="failed", findings=len(res.findings), note=_short_error(res.error) + tries)
+        elif res.findings:
+            note = "recovered from prose" if res.recovered else ""
+            if attempts > 1:
+                note = f"{note}{tries}" if note else f"ok on try {attempts}"
+            self.board.update(tid, state="done", findings=len(res.findings), steps=res.steps, note=note)
+        elif res.reported:
+            self.board.update(tid, state="empty", findings=0, steps=res.steps,
+                              note=(f"clean on try {attempts}" if attempts > 1 else ""))
+        else:
+            note = f"no report after {attempts} tries" if attempts > 1 else "model didn't call the tool"
+            self.board.update(tid, state="noreport", findings=0, steps=res.steps, note=note)
+
+    def _run_with_retries(self, tid: str, run_one, *, warm: bool = False) -> tuple[object, int]:
+        """Call ``run_one(temp_attempt)`` until it yields a usable answer, up to
+        ``cfg.retries`` extra times. Each retry runs in a fresh context at a
+        warmer temperature. A ``warm`` run (manual retry) never uses the base
+        temperature — even its first attempt samples off zero, since the
+        deterministic attempt already failed."""
+        total = 1 + max(0, self.cfg.retries)
+        res = None
+        for i in range(total):
+            if warm and i == 0:
+                note = "manual retry…"
+            elif i:
+                note = f"retrying ({i}/{total - 1})…"
+            else:
+                note = ""
+            self.board.update(tid, state="running", note=note)
+            res = run_one(i + 1 if warm else i)  # temp-attempt: warm shifts off zero
+            if not _needs_retry(res):
+                return res, i + 1
+        return res, total
+
+    def _on_step(self, event, _step_num: int, tid: str) -> None:
+        self.board.bump_step(tid)
+        rec = extract_step_record(event)
+        if rec is not None:
+            self.board.append_step(tid, rec)
+
+    # ── job execution ──────────────────────────────────────────────────────
+    def _run_job(self, tid: str, *, warm: bool = False) -> None:
+        """Run one job (regular or integration) to a usable answer, record it to
+        the board, and store its findings/error for finalize."""
+        if tid == self.integration_tid:
+            manifest_text = render_manifest(self.manifest)
+            def run_one(attempt: int):
+                return run_subagent(
+                    dimension=INTEGRATION,
+                    annotated_diff="",
+                    default_path=None,
+                    llm_config=self.cfg.llm,
+                    workspace=self.workspace,
+                    use_terminal=self.cfg.use_terminal,
+                    max_iterations=self.cfg.max_iterations,
+                    task_message=lambda rt: build_integration_message(manifest_text, rt),
+                    temperature=_retry_temperature(self.cfg.llm.temperature, attempt) if attempt else None,
+                    on_step=lambda e, n, _tid=tid: self._on_step(e, n, _tid),
+                )
+        else:
+            dim, chunk = self._dims[tid]
+            # In combined mode the task message covers all active dimensions at
+            # once and asks the model to tag each finding with a "category" field.
+            task_msg = None
+            if dim.key == COMBINED.key:
+                task_msg = lambda rt, _a=chunk.annotated: build_combined_task_message(self.cfg.dimensions, _a, rt)
+            def run_one(attempt: int):
+                return run_subagent(
+                    dimension=dim,
+                    annotated_diff=chunk.annotated,
+                    default_path=chunk.default_path,
+                    llm_config=self.cfg.llm,
+                    workspace=self.workspace,
+                    use_terminal=self.cfg.use_terminal,
+                    max_iterations=self.cfg.max_iterations,
+                    temperature=_retry_temperature(self.cfg.llm.temperature, attempt) if attempt else None,
+                    task_message=task_msg,
+                    on_step=lambda e, n, _tid=tid: self._on_step(e, n, _tid),
+                )
+        res, attempts = self._run_with_retries(tid, run_one, warm=warm)
+        self._record(tid, res, attempts)
+        with self._lock:
+            self.results[tid] = res.findings
+            self.tid_errors[tid] = res.error or ""
+
+    def run_all(self) -> None:
+        """Run every job once, blocking until all are done."""
+        with ThreadPoolExecutor(max_workers=max(1, self.cfg.concurrency)) as pool:
+            futures = {pool.submit(self._run_job, tid): tid for tid, _, _ in self.jobs}
+            if self.integration_tid:
+                futures[pool.submit(self._run_job, self.integration_tid)] = self.integration_tid
+            for fut in as_completed(futures):
+                try:
+                    fut.result()
+                except Exception as e:
+                    with self._lock:
+                        self.errors.append(f"worker crashed: {type(e).__name__}: {e}")
+
+    def rerun(self, tid: str) -> bool:
+        """Re-run a finished job on a background thread, starting warm. Returns
+        False (a no-op) if the job is unknown or still in flight."""
+        if tid not in self._dims and tid != self.integration_tid:
+            return False
+        with self._lock:
+            if tid in self._active:
+                return False
+            row = self.board.rows.get(tid)
+            if row is None or row.state not in _DONE_STATES:
+                return False
+            self._active.add(tid)
+
+        def _go() -> None:
+            try:
+                self.board.reset_for_rerun(tid)
+                self._run_job(tid, warm=True)
+            except Exception as e:
+                with self._lock:
+                    self.errors.append(f"rerun {tid}: {type(e).__name__}: {e}")
+            finally:
+                with self._lock:
+                    self._active.discard(tid)
+
+        threading.Thread(target=_go, daemon=True).start()
+        return True
+
+    # ── finalize ───────────────────────────────────────────────────────────
+    def finalize(self) -> ReviewOutcome:
+        """Validate, dedupe, filter, and (unless dry-run) post the review."""
+        with self._lock:
+            all_findings = [f for fs in self.results.values() for f in fs]
+            errors = list(self.errors) + [f"{tid}: {e}" for tid, e in self.tid_errors.items() if e]
+        vr = validate_and_dedupe(all_findings, self.file_map)
+
+        from .findings import _SEV_RANK, filter_min_severity
+        valid = filter_min_severity(vr.valid, self.cfg.min_severity)
+        valid.sort(key=lambda f: _SEV_RANK.get(f.normalized_severity(), 9))
+        posted = valid[: self.cfg.max_comments]
+
+        review_url = None
+        if posted and not self.cfg.dry_run:
+            comments = [
+                {"path": f.path, "line": f.line, "side": f.side, "body": f.comment_body()}
+                for f in posted
+            ]
+            body = _summary_body(self.info, posted, self.cfg)
+            try:
+                resp = github.post_review(
+                    self.info.ref, commit_id=self.info.head_sha, comments=comments, body=body
+                )
+                review_url = resp.get("html_url")
+            except github.GhError as e:
+                errors.append(f"posting review: {e}")
+
+        return ReviewOutcome(
+            posted=posted,
+            all_findings=valid,
+            snapped=len(vr.snapped),
+            dropped=len(vr.dropped),
+            errors=errors,
+            review_url=review_url,
+        )
+
+
 def _execute_review(
     board: StatusBoard,
     jobs: list[tuple[str, "Dimension", "Chunk"]],
@@ -196,136 +402,9 @@ def _execute_review(
     file_map: dict,
 ) -> ReviewOutcome:
     """Run all subagent jobs and return the final outcome. No UI concerns."""
-    results: dict[str, list[Finding]] = {}
-    errors: list[str] = []
-
-    def _record(tid: str, res, attempts: int) -> None:
-        tries = f" · {attempts} tries" if attempts > 1 else ""
-        if res.error:
-            board.update(tid, state="failed", findings=len(res.findings), note=_short_error(res.error) + tries)
-        elif res.findings:
-            note = "recovered from prose" if res.recovered else ""
-            if attempts > 1:
-                note = f"{note}{tries}" if note else f"ok on try {attempts}"
-            board.update(tid, state="done", findings=len(res.findings), steps=res.steps, note=note)
-        elif res.reported:
-            board.update(tid, state="empty", findings=0, steps=res.steps,
-                         note=(f"clean on try {attempts}" if attempts > 1 else ""))
-        else:
-            note = f"no report after {attempts} tries" if attempts > 1 else "model didn't call the tool"
-            board.update(tid, state="noreport", findings=0, steps=res.steps, note=note)
-
-    def _run_with_retries(tid: str, run_one) -> tuple[object, int]:
-        """Call ``run_one(attempt)`` until it yields a usable answer, up to
-        ``cfg.retries`` extra times. Each retry runs in a fresh context at a
-        warmer temperature."""
-        total = 1 + max(0, cfg.retries)
-        res = None
-        for attempt in range(total):
-            board.update(tid, state="running",
-                         note=(f"retrying ({attempt}/{total - 1})…" if attempt else ""))
-            res = run_one(attempt)
-            if not _needs_retry(res):
-                return res, attempt + 1
-        return res, total
-
-    def _on_step(event, _step_num: int, tid: str) -> None:
-        board.bump_step(tid)
-        rec = extract_step_record(event)
-        if rec is not None:
-            board.append_step(tid, rec)
-
-    def work(tid: str, dim: Dimension, chunk: Chunk) -> tuple[str, list[Finding], str | None]:
-        # In combined mode the task message covers all active dimensions at once
-        # and asks the model to tag each finding with a "category" field.
-        task_msg = None
-        if dim.key == COMBINED.key:
-            task_msg = lambda rt, _a=chunk.annotated: build_combined_task_message(cfg.dimensions, _a, rt)
-
-        def run_one(attempt: int):
-            return run_subagent(
-                dimension=dim,
-                annotated_diff=chunk.annotated,
-                default_path=chunk.default_path,
-                llm_config=cfg.llm,
-                workspace=workspace,
-                use_terminal=cfg.use_terminal,
-                max_iterations=cfg.max_iterations,
-                temperature=_retry_temperature(cfg.llm.temperature, attempt) if attempt else None,
-                task_message=task_msg,
-                on_step=lambda e, n, _tid=tid: _on_step(e, n, _tid),
-            )
-        res, attempts = _run_with_retries(tid, run_one)
-        _record(tid, res, attempts)
-        return tid, res.findings, res.error
-
-    def integration_work(tid: str) -> tuple[str, list[Finding], str | None]:
-        manifest_text = render_manifest(manifest)
-        def run_one(attempt: int):
-            return run_subagent(
-                dimension=INTEGRATION,
-                annotated_diff="",
-                default_path=None,
-                llm_config=cfg.llm,
-                workspace=workspace,
-                use_terminal=cfg.use_terminal,
-                max_iterations=cfg.max_iterations,
-                task_message=lambda rt: build_integration_message(manifest_text, rt),
-                temperature=_retry_temperature(cfg.llm.temperature, attempt) if attempt else None,
-                on_step=lambda e, n, _tid=tid: _on_step(e, n, _tid),
-            )
-        res, attempts = _run_with_retries(tid, run_one)
-        _record(tid, res, attempts)
-        return tid, res.findings, res.error
-
-    with ThreadPoolExecutor(max_workers=max(1, cfg.concurrency)) as pool:
-        futures = [pool.submit(work, tid, dim, chunk) for tid, dim, chunk in jobs]
-        if integration_tid:
-            futures.append(pool.submit(integration_work, integration_tid))
-        pending = set(futures)
-        while pending:
-            done_futs, pending = _wait_some(pending)
-            for fut in done_futs:
-                try:
-                    tid, findings, err = fut.result()
-                except Exception as e:
-                    errors.append(f"worker crashed: {type(e).__name__}: {e}")
-                    continue
-                results[tid] = findings
-                if err:
-                    errors.append(f"{tid}: {err}")
-
-    all_findings = [f for fs in results.values() for f in fs]
-    vr = validate_and_dedupe(all_findings, file_map)
-
-    from .findings import _SEV_RANK, filter_min_severity
-    valid = filter_min_severity(vr.valid, cfg.min_severity)
-    valid.sort(key=lambda f: _SEV_RANK.get(f.normalized_severity(), 9))
-    posted = valid[: cfg.max_comments]
-
-    review_url = None
-    if posted and not cfg.dry_run:
-        comments = [
-            {"path": f.path, "line": f.line, "side": f.side, "body": f.comment_body()}
-            for f in posted
-        ]
-        body = _summary_body(info, posted, cfg)
-        try:
-            resp = github.post_review(
-                info.ref, commit_id=info.head_sha, comments=comments, body=body
-            )
-            review_url = resp.get("html_url")
-        except github.GhError as e:
-            errors.append(f"posting review: {e}")
-
-    return ReviewOutcome(
-        posted=posted,
-        all_findings=valid,
-        snapped=len(vr.snapped),
-        dropped=len(vr.dropped),
-        errors=errors,
-        review_url=review_url,
-    )
+    review = _Review(board, jobs, integration_tid, manifest, cfg, workspace, info, file_map)
+    review.run_all()
+    return review.finalize()
 
 
 def run_review(info: github.PRInfo, file_diffs: list[FileDiff], cfg: ReviewConfig, workspace: str) -> ReviewOutcome:
@@ -347,8 +426,9 @@ def run_review_with_tui(
 
     The TUI runs in the main thread (textual owns the event loop); orchestration
     runs in a background thread and posts updates to the shared StatusBoard.
-    The TUI stays alive after the review finishes so the user can browse results;
-    it exits when they press q.
+    The TUI stays alive after the review finishes so the user can browse results
+    and manually retry any subagent (the `r` key); it exits when they press q.
+    Validation and posting happen once, on quit, so those retries are included.
     """
     board = StatusBoard()
     jobs, integration_tid, manifest, file_map = _setup_review(file_diffs, cfg, board)
@@ -356,21 +436,24 @@ def run_review_with_tui(
         _print_no_chunks(file_diffs, cfg)
         return ReviewOutcome([], [], 0, 0, [])
 
-    outcome_ref: list[ReviewOutcome | None] = [None]
+    review = _Review(board, jobs, integration_tid, manifest, cfg, workspace, info, file_map)
 
-    def _background() -> None:
-        outcome_ref[0] = _execute_review(
-            board, jobs, integration_tid, manifest, cfg, workspace, info, file_map
-        )
-
-    t = threading.Thread(target=_background, daemon=True)
+    t = threading.Thread(target=review.run_all, daemon=True)
     t.start()
 
-    app = TallyApp(board=board, pr_title=f"{info.ref.slug}#{info.ref.number}")
+    app = TallyApp(
+        board=board,
+        pr_title=f"{info.ref.slug}#{info.ref.number}",
+        pr_subject=info.title,
+        controller=review,
+    )
     app.run()
 
+    # Posting is deferred until the user quits so any manual retries (the `r`
+    # key) are reflected in what gets posted. Wait for the initial batch and any
+    # in-flight retry to settle first.
     t.join(timeout=10)
-    return outcome_ref[0] or ReviewOutcome([], [], 0, 0, ["TUI exited before review finished"])
+    return review.finalize()
 
 
 def _print_no_chunks(file_diffs: list[FileDiff], cfg: ReviewConfig) -> None:
@@ -382,15 +465,6 @@ def _print_no_chunks(file_diffs: list[FileDiff], cfg: ReviewConfig) -> None:
         )
     else:
         console.print("[yellow]No reviewable changes in this PR (binary/removed only).[/]")
-
-
-def _wait_some(pending):
-    """Return (done, still_pending) as soon as at least one future completes."""
-    done = set()
-    for fut in as_completed(pending, timeout=None):
-        done.add(fut)
-        break
-    return done, pending - done
 
 
 def _summary_body(info: github.PRInfo, posted: list[Finding], cfg: ReviewConfig) -> str:
