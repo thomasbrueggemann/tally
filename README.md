@@ -107,12 +107,14 @@ Flags override environment variables override defaults.
 | `--api-key` | `TALLY_API_KEY` / `LLM_API_KEY` | `local` | usually ignored by local servers |
 | `--dimensions` | | all | comma-separated subset |
 | `--concurrency` | | `2` | max subagents hitting the local model at once; the rest queue. `1` = strictly serial (safest for a single local model); raise only for batching backends like vLLM |
-| `--max-iterations` | | `8` | max agent steps per subagent |
-| `--retries` | | `1` | extra attempts for a subagent that returns no usable answer; each retry is a fresh context at a higher temperature |
+| `--max-iterations` | | `20` | max agent steps per subagent |
+| `--retries` | | `5` | extra attempts for a subagent that returns no usable answer; each retry is a fresh context at a higher temperature (press `r` in the TUI to trigger one by hand) |
 | `--include-docs` | | off | also review prose/lock files (`.md`, `.lock`, …), skipped by default |
 | `--max-comments` | | `50` | cap on inline comments posted |
 | `--min-severity` | | none | drop findings weaker than this (`critical`/`high`/`medium`/`low`/`nit`) |
 | `--no-integration` | | off | skip the cross-file integration pass |
+| `--altitude` | | off | add a whole-PR structure/design pass; its notes land in the review summary, not as inline comments |
+| `--no-combined` | | off | one subagent per dimension per file-group instead of folding all dimensions into one (more LLM calls); combined is the default |
 | `--no-native-tools` | | off | prompt-based tool calling for models without native tool support |
 | `--explore` | | off | give subagents a terminal to read the cloned worktree (clones the branch; can make small models wander) |
 | `--no-clone` | | off | never clone, even with `--explore` |
@@ -137,8 +139,15 @@ useful, structured output:
   dropped from the fan-out by default — the code-bug dimensions have nothing to
   do there, and reviewing them just burns local-model calls and tends to provoke
   dropped-protocol "no report" rows. Opt back in with `--include-docs`.
-- **Nudge-retry.** If a subagent finishes without ever calling `report`, it gets
-  one firm nudge to call the tool, then re-runs within the same context.
+- **Forced tool calls.** With native tool calling, tally binds the model to the
+  `report` tool via `tool_choice` until it has actually reported — so a weak model
+  can't answer in prose instead of acting — then releases it so `finish` can still
+  end the run. Servers that don't honor `tool_choice` fall back to the nudges below.
+- **Bounded nudges.** A plain-prose reply makes the SDK mark the run *finished*
+  after a single step, cutting off a model that "thinks out loud" before it ever
+  reaches `report`. So if a subagent stops without reporting, tally nudges it to
+  continue in the *same* conversation for a few rounds — cheaper than a cold retry
+  and it keeps the model's own reasoning in context — before giving up to salvage.
 - **Fresh-context retry.** If a subagent still returns no usable answer (dropped
   the protocol, or a transient error), it's retried from scratch — a new context
   at a higher temperature, since at `temperature=0` a plain re-run would just
@@ -170,7 +179,7 @@ PR url ──▶ gh: fetch PR + per-file patches ──▶ parse unified diff
         ┌───────────────── fan out: dimension × file-group ─────────────────┐
         │  subagent (tiny prompt, report+finish tools, fresh context)       │
         │  reads annotated diff → report tool → findings                    │
-        │     ↳ no tool call? nudge once, then salvage findings from prose   │
+        │     ↳ no tool call? force `report`, nudge a few, then salvage    │
         └───────────────────────────────────────────────────────────────────┘
                                                      │
         validate every finding against the diff · snap near-misses · dedupe

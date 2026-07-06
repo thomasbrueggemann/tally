@@ -27,7 +27,8 @@ from .llmconfig import LLMConfig
 from .reviewers import BASE_SYSTEM_PROMPT, Dimension, build_task_message
 
 # Sent when a small model "drops" the agentic protocol (answers in prose / stops
-# without ever calling the tool). One firm, tiny nudge — not a conversation.
+# without ever calling the tool). Re-sent for each bounded continuation attempt
+# (see ``max_nudges``); kept firm and tiny so it steers without derailing.
 NUDGE_MESSAGE = (
     "You did not call the `report` tool. Do not reply in prose. Call the "
     "`report` tool now with your findings as the `findings` list (use an empty "
@@ -180,6 +181,7 @@ def run_subagent(
     max_iterations: int = 8,
     allow_recovery: bool = True,
     force_report_tool: bool = True,
+    max_nudges: int = 2,
     on_step=None,
     task_message=None,
     temperature: float | None = None,
@@ -191,11 +193,12 @@ def run_subagent(
       * ``tool_choice`` forcing (``force_report_tool``): bind the model to the
         `report` tool at the provider level until it has actually reported, so it
         cannot answer in prose — prompting alone doesn't hold weak models;
-      * a single firm nudge if the model never calls the tool;
+      * up to ``max_nudges`` bounded continuations if the model never calls the
+        tool (see the recovery block below for why a single step isn't enough);
       * prose salvage as a last resort so dropped-protocol answers aren't lost.
 
     The last three are layered fallbacks: forcing handles servers that honor
-    ``tool_choice``; the nudge + salvage cover servers that ignore it.
+    ``tool_choice``; the nudges + salvage cover servers that ignore it.
 
     ``task_message`` lets a caller supply the opening user message instead of the
     default per-diff one — it's a callable ``(report_tool_name) -> str`` (used by
@@ -259,12 +262,22 @@ def run_subagent(
 
         recovered = False
         if not sink.called and allow_recovery:
-            # The model dropped the protocol. Nudge once, then salvage prose.
-            try:
-                conv.send_message(NUDGE_MESSAGE)
-                conv.run()
-            except Exception:
-                pass
+            # A prose (content) reply makes OpenHands mark the run FINISHED after
+            # a single step — so a model that "thinks out loud" before acting is
+            # cut off before it ever reaches the `report` tool. Rather than give
+            # up (which triggers an expensive cold retry in the orchestrator),
+            # nudge it to continue in the SAME conversation for a few rounds: this
+            # keeps its own reasoning in context and is far cheaper than a fresh
+            # attempt. With tool_choice forcing each nudged turn is a *forced*
+            # `report`, so on a compliant server this lands on the first nudge.
+            for _ in range(max(0, max_nudges)):
+                try:
+                    conv.send_message(NUDGE_MESSAGE)
+                    conv.run()
+                except Exception:
+                    break
+                if sink.called:
+                    break
         if not sink.called:
             salvaged = _findings_from_text(_assistant_text(conv))
             if salvaged:

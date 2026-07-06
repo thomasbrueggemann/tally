@@ -378,10 +378,15 @@ def _staged_server(responses):
     return srv
 
 
-# attempt 1 drops the protocol on both its turns; a fresh attempt 2 reports.
+# Attempt 1 drops the protocol on every turn it gets — the initial run plus both
+# in-attempt nudges (default max_nudges=2), i.e. three prose turns — so the
+# report is only reached by a fresh attempt 2. This is what still separates
+# "recovered by a cold retry" from "not recovered" now that a single attempt
+# nudges more than once.
 _DROP_THEN_REPORT = [
     {"type": "text", "content": "let me think out loud instead of using the tool"},
-    {"type": "text", "content": "still ignoring the tool after the nudge"},
+    {"type": "text", "content": "still ignoring the tool after the first nudge"},
+    {"type": "text", "content": "and still ignoring it after the second nudge"},
     {"type": "tool", "name": "report", "args": {"findings": [
         {"path": "calc.py", "line": 3, "severity": "high", "title": "div by zero",
          "body": "divide() does not guard b == 0"}]}},

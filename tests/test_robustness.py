@@ -274,6 +274,52 @@ def test_nudge_recovers_tool_call(tmp_path):
     assert len(res.findings) == 1
 
 
+def test_multi_step_prose_then_reports(tmp_path):
+    """A model that reasons in prose across two steps still reaches `report`.
+
+    OpenHands marks the run FINISHED after each prose reply, so a single nudge
+    would give up before the model's second thought. The bounded nudge loop keeps
+    the same conversation going long enough to land the tool call.
+    """
+    srv = _make_server([
+        {"type": "text", "content": "Let me analyze the first change..."},
+        {"type": "text", "content": "and now the second one..."},
+        {"type": "tool", "name": "report", "args": {"findings": [{"path": "calc.py", "line": 3, "body": "bug"}]}},
+    ])
+    try:
+        res = _run(srv, tmp_path)
+    finally:
+        srv.shutdown()
+    assert res.reported is True  # recovered via the second nudge, not a cold retry
+    assert res.recovered is False
+    assert len(res.findings) == 1
+
+
+def test_nudges_are_bounded(tmp_path):
+    """max_nudges caps the continuations so a hopeless model can't loop forever."""
+    srv = _make_server([{"type": "text", "content": f"prose {i}"} for i in range(6)])
+    try:
+        cfg = LLMConfig(
+            model="openai/mock", base_url=f"http://127.0.0.1:{srv.server_address[1]}/v1",
+            api_key="x", timeout=20, num_retries=0,
+        )
+        fd = parse_patch("calc.py", "modified", PATCH)
+        res = run_subagent(
+            dimension=DIMENSIONS_BY_KEY["logical-bugs"],
+            annotated_diff="### calc.py\n" + fd.annotated(),
+            default_path="calc.py",
+            llm_config=cfg,
+            workspace=str(tmp_path),
+            max_iterations=6,
+            max_nudges=1,  # initial run + exactly one nudge, then salvage
+        )
+    finally:
+        srv.shutdown()
+    assert res.reported is False
+    assert res.recovered is False  # no parseable findings in the prose
+    assert res.findings == []
+
+
 def test_no_report_state(tmp_path):
     """Model never reports and writes no parseable findings -> empty, not error."""
     srv = _make_server([
