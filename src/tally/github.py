@@ -49,6 +49,7 @@ class PRInfo:
     base_ref: str
     state: str
     changed_files: int
+    body: str = ""  # PR description — the author's stated intent, used by the altitude pass
 
 
 def parse_pr_url(value: str) -> PRRef:
@@ -109,6 +110,7 @@ def get_pr_info(ref: PRRef) -> PRInfo:
     return PRInfo(
         ref=ref,
         title=data.get("title", ""),
+        body=data.get("body") or "",
         head_sha=head.get("sha", ""),
         head_ref=head.get("ref", ""),
         head_repo=head_repo,

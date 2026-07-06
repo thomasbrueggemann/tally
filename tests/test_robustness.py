@@ -353,7 +353,8 @@ def _make_review(monkeypatch, run_subagent_stub, *, retries=1):
     board.add(tid, dim.title, chunk.scope)
     cfg = ReviewConfig(llm=LLMConfig(model="openai/mock"), retries=retries,
                        concurrency=1, dry_run=True)
-    review = _Review(board, [(tid, dim, chunk)], None, None, cfg, "/tmp", None, {})
+    # args: board, jobs, integration_tid, altitude_tid, manifest, cfg, workspace, info, file_map
+    review = _Review(board, [(tid, dim, chunk)], None, None, None, cfg, "/tmp", None, {})
     return review, board, tid
 
 

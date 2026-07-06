@@ -16,10 +16,25 @@ from dataclasses import dataclass, field
 
 from . import github
 from .diff import FileDiff, is_code_file
-from .findings import Finding, validate_and_dedupe
+from .findings import Finding, Note, coerce_notes, validate_and_dedupe
 from .llmconfig import LLMConfig
-from .manifest import build_change_manifest, has_cross_file_signal, render_manifest
-from .reviewers import COMBINED, DIMENSIONS, INTEGRATION, Dimension, build_combined_task_message, build_integration_message
+from .manifest import (
+    build_change_manifest,
+    has_altitude_signal,
+    has_cross_file_signal,
+    render_manifest,
+    render_pr_summary,
+)
+from .reviewers import (
+    ALTITUDE,
+    COMBINED,
+    DIMENSIONS,
+    INTEGRATION,
+    Dimension,
+    build_altitude_message,
+    build_combined_task_message,
+    build_integration_message,
+)
 from .subagent import run_subagent
 from .ui import _DONE_STATES, StatusBoard, TallyApp, console, extract_step_record, live
 
@@ -92,6 +107,11 @@ class ReviewConfig:
     # (renamed/removed symbols still used, signature changes callers missed). It
     # shares the same concurrency cap, so it's queued like any other subagent.
     integration: bool = True
+    # One extra subagent that judges the change's overall shape/coherence from a
+    # computed PR summary (does the structure make sense as a whole). Off by
+    # default: it's the highest-variance pass for a small local model, and its
+    # findings land in the review summary body rather than as inline comments.
+    altitude: bool = False
     # Extra attempts for a subagent that produced no usable answer (dropped the
     # protocol, or a transient error) — each retry is a fresh context at a higher
     # temperature. Successful subagents never retry, so load only grows where a
@@ -114,6 +134,7 @@ class ReviewOutcome:
     dropped: int
     errors: list[str]
     review_url: str | None = None
+    notes: list[Note] = field(default_factory=list)  # whole-PR altitude observations
 
 
 def _task_id(dim_key: str, idx: int) -> str:
@@ -152,15 +173,16 @@ def _retry_temperature(base: float, attempt: int) -> float:
 
 def _setup_review(
     file_diffs: list[FileDiff], cfg: ReviewConfig, board: StatusBoard
-) -> tuple[list[tuple[str, "Dimension", "Chunk"]], str | None, object, dict]:
-    """Populate *board* with task rows and return (jobs, integration_tid, manifest, file_map).
+) -> tuple[list[tuple[str, "Dimension", "Chunk"]], str | None, str | None, object, dict]:
+    """Populate *board* with task rows and return
+    (jobs, integration_tid, altitude_tid, manifest, file_map).
 
-    Returns ([], None, None, {}) when there is nothing to review (caller should
-    check for an empty jobs list and return early).
+    Returns ([], None, None, None, {}) when there is nothing to review (caller
+    should check for an empty jobs list and return early).
     """
     chunks = build_chunks(file_diffs, skip_docs=not cfg.review_docs)
     if not chunks:
-        return [], None, None, {}
+        return [], None, None, None, {}
 
     jobs: list[tuple[str, Dimension, Chunk]] = []
     if cfg.combined:
@@ -182,8 +204,13 @@ def _setup_review(
         integration_tid = _task_id(INTEGRATION.key, 0)
         board.add(integration_tid, INTEGRATION.title, f"{manifest.file_count} files")
 
+    altitude_tid: str | None = None
+    if cfg.altitude and has_altitude_signal(manifest):
+        altitude_tid = _task_id(ALTITUDE.key, 0)
+        board.add(altitude_tid, ALTITUDE.title, f"{manifest.file_count} files")
+
     file_map = {fd.path: fd for fd in file_diffs}
-    return jobs, integration_tid, manifest, file_map
+    return jobs, integration_tid, altitude_tid, manifest, file_map
 
 
 class _Review:
@@ -202,6 +229,7 @@ class _Review:
         board: StatusBoard,
         jobs: list[tuple[str, "Dimension", "Chunk"]],
         integration_tid: str | None,
+        altitude_tid: str | None,
         manifest,
         cfg: ReviewConfig,
         workspace: str,
@@ -211,12 +239,14 @@ class _Review:
         self.board = board
         self.jobs = jobs
         self.integration_tid = integration_tid
+        self.altitude_tid = altitude_tid
         self.manifest = manifest
         self.cfg = cfg
         self.workspace = workspace
         self.info = info
         self.file_map = file_map
         self.results: dict[str, list[Finding]] = {}
+        self.notes: list[Note] = []  # altitude observations (rerun replaces wholesale)
         self.tid_errors: dict[str, str] = {}  # per-task error, overwritten on rerun
         self.errors: list[str] = []  # global errors (worker crash, posting)
         self._lock = threading.Lock()
@@ -238,6 +268,22 @@ class _Review:
         elif res.reported:
             self.board.update(tid, state="empty", findings=0, steps=res.steps,
                               note=(f"clean on try {attempts}" if attempts > 1 else ""))
+        else:
+            note = f"no report after {attempts} tries" if attempts > 1 else "model didn't call the tool"
+            self.board.update(tid, state="noreport", findings=0, steps=res.steps, note=note)
+
+    def _record_notes(self, tid: str, res, notes: list, attempts: int) -> None:
+        """Board recording for the altitude job, whose answer is a note count
+        rather than line-anchored findings."""
+        tries = f" · {attempts} tries" if attempts > 1 else ""
+        if res.error:
+            self.board.update(tid, state="failed", findings=len(notes), note=_short_error(res.error) + tries)
+        elif notes:
+            self.board.update(tid, state="done", findings=len(notes), steps=res.steps,
+                              note=(f"ok on try {attempts}" if attempts > 1 else ""))
+        elif res.reported:
+            self.board.update(tid, state="empty", findings=0, steps=res.steps,
+                              note=(f"sound on try {attempts}" if attempts > 1 else "structure sound"))
         else:
             note = f"no report after {attempts} tries" if attempts > 1 else "model didn't call the tool"
             self.board.update(tid, state="noreport", findings=0, steps=res.steps, note=note)
@@ -273,6 +319,28 @@ class _Review:
     def _run_job(self, tid: str, *, warm: bool = False) -> None:
         """Run one job (regular or integration) to a usable answer, record it to
         the board, and store its findings/error for finalize."""
+        if tid == self.altitude_tid:
+            summary = render_pr_summary(self.manifest, self.info.title, self.info.body)
+            def run_one(attempt: int):
+                return run_subagent(
+                    dimension=ALTITUDE,
+                    annotated_diff="",
+                    default_path=None,
+                    llm_config=self.cfg.llm,
+                    workspace=self.workspace,
+                    use_terminal=self.cfg.use_terminal,
+                    max_iterations=self.cfg.max_iterations,
+                    task_message=lambda rt: build_altitude_message(summary, rt),
+                    temperature=_retry_temperature(self.cfg.llm.temperature, attempt) if attempt else None,
+                    on_step=lambda e, n, _tid=tid: self._on_step(e, n, _tid),
+                )
+            res, attempts = self._run_with_retries(tid, run_one, warm=warm)
+            notes = coerce_notes(res.raw_items)
+            self._record_notes(tid, res, notes, attempts)
+            with self._lock:
+                self.notes = notes  # rerun replaces the previous altitude answer
+                self.tid_errors[tid] = res.error or ""
+            return
         if tid == self.integration_tid:
             manifest_text = render_manifest(self.manifest)
             def run_one(attempt: int):
@@ -320,6 +388,8 @@ class _Review:
             futures = {pool.submit(self._run_job, tid): tid for tid, _, _ in self.jobs}
             if self.integration_tid:
                 futures[pool.submit(self._run_job, self.integration_tid)] = self.integration_tid
+            if self.altitude_tid:
+                futures[pool.submit(self._run_job, self.altitude_tid)] = self.altitude_tid
             for fut in as_completed(futures):
                 try:
                     fut.result()
@@ -330,7 +400,7 @@ class _Review:
     def rerun(self, tid: str) -> bool:
         """Re-run a finished job on a background thread, starting warm. Returns
         False (a no-op) if the job is unknown or still in flight."""
-        if tid not in self._dims and tid != self.integration_tid:
+        if tid not in self._dims and tid not in (self.integration_tid, self.altitude_tid):
             return False
         with self._lock:
             if tid in self._active:
@@ -359,6 +429,7 @@ class _Review:
         """Validate, dedupe, filter, and (unless dry-run) post the review."""
         with self._lock:
             all_findings = [f for fs in self.results.values() for f in fs]
+            notes = list(self.notes)
             errors = list(self.errors) + [f"{tid}: {e}" for tid, e in self.tid_errors.items() if e]
         vr = validate_and_dedupe(all_findings, self.file_map)
 
@@ -368,12 +439,14 @@ class _Review:
         posted = valid[: self.cfg.max_comments]
 
         review_url = None
-        if posted and not self.cfg.dry_run:
+        # Post when there is anything to say — inline comments OR altitude notes
+        # (a notes-only review is a valid COMMENT review carrying just the body).
+        if (posted or notes) and not self.cfg.dry_run:
             comments = [
                 {"path": f.path, "line": f.line, "side": f.side, "body": f.comment_body()}
                 for f in posted
             ]
-            body = _summary_body(self.info, posted, self.cfg)
+            body = _summary_body(self.info, posted, self.cfg, notes)
             try:
                 resp = github.post_review(
                     self.info.ref, commit_id=self.info.head_sha, comments=comments, body=body
@@ -389,6 +462,7 @@ class _Review:
             dropped=len(vr.dropped),
             errors=errors,
             review_url=review_url,
+            notes=notes,
         )
 
 
@@ -396,6 +470,7 @@ def _execute_review(
     board: StatusBoard,
     jobs: list[tuple[str, "Dimension", "Chunk"]],
     integration_tid: str | None,
+    altitude_tid: str | None,
     manifest,
     cfg: ReviewConfig,
     workspace: str,
@@ -403,7 +478,7 @@ def _execute_review(
     file_map: dict,
 ) -> ReviewOutcome:
     """Run all subagent jobs and return the final outcome. No UI concerns."""
-    review = _Review(board, jobs, integration_tid, manifest, cfg, workspace, info, file_map)
+    review = _Review(board, jobs, integration_tid, altitude_tid, manifest, cfg, workspace, info, file_map)
     review.run_all()
     return review.finalize()
 
@@ -411,13 +486,15 @@ def _execute_review(
 def run_review(info: github.PRInfo, file_diffs: list[FileDiff], cfg: ReviewConfig, workspace: str) -> ReviewOutcome:
     """Run the review with a plain rich.live status table (no interactivity)."""
     board = StatusBoard()
-    jobs, integration_tid, manifest, file_map = _setup_review(file_diffs, cfg, board)
+    jobs, integration_tid, altitude_tid, manifest, file_map = _setup_review(file_diffs, cfg, board)
     if not jobs:
         _print_no_chunks(file_diffs, cfg)
         return ReviewOutcome([], [], 0, 0, [])
 
     with live(board):
-        return _execute_review(board, jobs, integration_tid, manifest, cfg, workspace, info, file_map)
+        return _execute_review(
+            board, jobs, integration_tid, altitude_tid, manifest, cfg, workspace, info, file_map
+        )
 
 
 def run_review_with_tui(
@@ -432,12 +509,14 @@ def run_review_with_tui(
     Validation and posting happen once, on quit, so those retries are included.
     """
     board = StatusBoard()
-    jobs, integration_tid, manifest, file_map = _setup_review(file_diffs, cfg, board)
+    jobs, integration_tid, altitude_tid, manifest, file_map = _setup_review(file_diffs, cfg, board)
     if not jobs:
         _print_no_chunks(file_diffs, cfg)
         return ReviewOutcome([], [], 0, 0, [])
 
-    review = _Review(board, jobs, integration_tid, manifest, cfg, workspace, info, file_map)
+    review = _Review(
+        board, jobs, integration_tid, altitude_tid, manifest, cfg, workspace, info, file_map
+    )
 
     # Flag to signal that all initial subagents have completed (manual retries
     # may still be in flight, but the initial batch is done).
@@ -497,7 +576,35 @@ def _print_no_chunks(file_diffs: list[FileDiff], cfg: ReviewConfig) -> None:
         console.print("[yellow]No reviewable changes in this PR (binary/removed only).[/]")
 
 
-def _summary_body(info: github.PRInfo, posted: list[Finding], cfg: ReviewConfig) -> str:
+def _severity_rank(sev: str) -> int:
+    from .findings import _SEV_RANK
+
+    return _SEV_RANK.get((sev or "medium").strip().lower(), 9)
+
+
+def _notes_section(notes: list[Note]) -> str:
+    """Render altitude observations as a summary-body section, worst-first.
+
+    Altitude findings have no line anchor, so this is their only home in the
+    posted review.
+    """
+    if not notes:
+        return ""
+    ordered = sorted(notes, key=lambda n: _severity_rank(n.severity))
+    lines = ["", "### 🛰️ Structure & design", ""]
+    for n in ordered:
+        sev = n.normalized_severity().upper()
+        head = f"- **[{sev}]** {n.title.strip()}" if n.title else f"- **[{sev}]**"
+        lines.append(head)
+        body = n.body.strip()
+        if body:
+            lines.append(f"  {body}")
+    return "\n".join(lines)
+
+
+def _summary_body(
+    info: github.PRInfo, posted: list[Finding], cfg: ReviewConfig, notes: list[Note] | None = None
+) -> str:
     by_dim: dict[str, int] = {}
     for f in posted:
         by_dim[f.dimension] = by_dim.get(f.dimension, 0) + 1
@@ -505,9 +612,10 @@ def _summary_body(info: github.PRInfo, posted: list[Finding], cfg: ReviewConfig)
     breakdown = "\n".join(lines) if lines else "- none"
     return (
         f"🔍 **tally** local multi-agent review — {len(posted)} inline comment(s).\n\n"
-        f"Model: `{cfg.llm.normalized_model()}` · "
+        f"Model: `{cfg.llm.display_model()}` · "
         f"dimensions: {', '.join(d.key for d in cfg.dimensions)}\n\n"
-        f"{breakdown}\n\n"
+        f"{breakdown}\n"
+        f"{_notes_section(notes or [])}\n\n"
         "<sub>Each comment was produced by an independent local subagent.</sub>"
     )
 

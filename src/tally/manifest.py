@@ -203,6 +203,15 @@ def has_cross_file_signal(manifest: ChangeManifest) -> bool:
     return manifest.file_count >= 2 and bool(manifest.crossrefs)
 
 
+def has_altitude_signal(manifest: ChangeManifest) -> bool:
+    """Worth an altitude pass only when the PR actually changes *structure* —
+    i.e. at least one file added or removed/changed a definition. A change with no
+    definitional footprint (pure edits inside existing bodies) gives the model
+    nothing but a file list to reason about, which is exactly where a small model
+    hallucinates design concerns."""
+    return bool(manifest.files)
+
+
 def render_manifest(m: ChangeManifest, max_defs_per_file: int = 10, max_refs: int = 6) -> str:
     """Render the manifest as a compact prompt for the integration subagent."""
     out: list[str] = [
@@ -237,4 +246,58 @@ def render_manifest(m: ChangeManifest, max_defs_per_file: int = 10, max_refs: in
             for path, lineno, text in cr.refs[:max_refs]:
                 out.append(f"    - {path}:{lineno}   {text}")
         out.append("")
+    return "\n".join(out).rstrip()
+
+
+def render_pr_summary(
+    m: ChangeManifest,
+    title: str | None = None,
+    description: str | None = None,
+    max_defs_per_file: int = 12,
+    max_description_chars: int = 800,
+) -> str:
+    """Render a compact whole-PR *structural* summary for the altitude pass.
+
+    Unlike ``render_manifest`` (which leads with computed cross-references for a
+    mechanical consistency check), this leads with the author's stated intent and
+    lists what each file structurally adds/removes — the material an altitude
+    reviewer needs to judge whether the change's shape matches its goal. It stays
+    a few hundred characters even for a large PR.
+    """
+    out: list[str] = []
+    if title:
+        out.append(f"Title: {title.strip()}")
+    if description and description.strip():
+        desc = description.strip()
+        if len(desc) > max_description_chars:
+            desc = desc[:max_description_chars].rstrip() + " …"
+        out.append("Description:")
+        out.append(desc)
+    out.append("")
+    out.append(
+        f"This PR touches {m.file_count} file(s). Definitions added / removed per "
+        "file (structural footprint only):"
+    )
+    out.append("")
+    any_defs = False
+    for fc in m.files:
+        if not fc.added and not fc.removed:
+            continue
+        any_defs = True
+        out.append(f"## {fc.path}")
+        if fc.removed:
+            out.append("  removed / changed:")
+            for d in fc.removed[:max_defs_per_file]:
+                out.append(f"    - {d.text}")
+            if len(fc.removed) > max_defs_per_file:
+                out.append(f"    - … (+{len(fc.removed) - max_defs_per_file} more)")
+        if fc.added:
+            out.append("  added:")
+            for d in fc.added[:max_defs_per_file]:
+                out.append(f"    + {d.text}")
+            if len(fc.added) > max_defs_per_file:
+                out.append(f"    + … (+{len(fc.added) - max_defs_per_file} more)")
+        out.append("")
+    if not any_defs:
+        out.append("(no top-level definitions added or removed)")
     return "\n".join(out).rstrip()

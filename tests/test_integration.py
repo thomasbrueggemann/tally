@@ -241,6 +241,96 @@ def test_integration_pass_can_be_disabled(integration_server, tmp_path):
     assert not any(f.dimension == "integration" for f in outcome.posted)
 
 
+# --- altitude (structure / design) pass ------------------------------------
+
+
+class _AltitudeHandler(_Handler):
+    """Emits a whole-PR structural note only when it sees the altitude summary,
+    so the per-chunk reviewers stay silent and the assertion isolates the
+    altitude subagent. The note carries no line number, as altitude findings do."""
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", 0))
+        body = json.loads(self.rfile.read(length) or b"{}")
+        messages = body.get("messages", [])
+        text = json.dumps(messages)
+        if any(m.get("role") == "tool" for m in messages):
+            name, args = "finish", {"message": "done"}
+        elif "PULL REQUEST SUMMARY" in text:
+            name = "report"
+            args = {"findings": [{
+                "severity": "medium",
+                "title": "PR mixes two concerns",
+                "body": "Renaming the config loader and adding a new caller are unrelated; split them.",
+            }]}
+        else:
+            name, args = "report", {"findings": []}  # per-chunk reviewers: nothing
+        tool_call = {"id": "c", "type": "function",
+                     "function": {"name": name, "arguments": json.dumps(args)}}
+        self._json({
+            "id": "chatcmpl-mock", "object": "chat.completion", "created": 0,
+            "model": body.get("model", "mock"),
+            "choices": [{"index": 0, "finish_reason": "tool_calls",
+                         "message": {"role": "assistant", "content": None, "tool_calls": [tool_call]}}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        })
+
+
+@pytest.fixture
+def altitude_server():
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _AltitudeHandler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    yield f"http://127.0.0.1:{srv.server_address[1]}/v1"
+    srv.shutdown()
+
+
+def _two_file_diffs():
+    return [parse_patch("lib.py", "modified", LIB_PATCH), parse_patch("app.py", "modified", APP_PATCH)]
+
+
+def test_altitude_pass_emits_summary_note(altitude_server, tmp_path):
+    cfg = ReviewConfig(
+        llm=LLMConfig(model="openai/mock", base_url=altitude_server, api_key="x", timeout=30, num_retries=0),
+        dimensions=[DIMENSIONS_BY_KEY["logical-bugs"]],
+        concurrency=1,  # the altitude subagent must queue behind the per-chunk one
+        max_iterations=6,
+        dry_run=True,
+        integration=False,
+        altitude=True,
+    )
+    info = PRInfo(
+        ref=PRRef("o", "r", 1), title="Rename config loader", body="",
+        head_sha="deadbeef", head_ref="feature", head_repo="o/r",
+        base_ref="main", state="open", changed_files=2,
+    )
+    outcome = run_review(info, _two_file_diffs(), cfg, str(tmp_path))
+
+    assert not outcome.errors
+    # The altitude answer lands as a whole-PR note, never as a line-anchored comment.
+    assert len(outcome.notes) == 1
+    assert outcome.notes[0].title == "PR mixes two concerns"
+    assert "split them" in outcome.notes[0].body
+    assert not outcome.posted
+
+
+def test_altitude_pass_off_by_default(altitude_server, tmp_path):
+    cfg = ReviewConfig(
+        llm=LLMConfig(model="openai/mock", base_url=altitude_server, api_key="x", timeout=30, num_retries=0),
+        dimensions=[DIMENSIONS_BY_KEY["logical-bugs"]],
+        concurrency=1,
+        max_iterations=6,
+        dry_run=True,
+        integration=False,
+    )
+    info = PRInfo(
+        ref=PRRef("o", "r", 1), title="t", head_sha="deadbeef", head_ref="feature",
+        head_repo="o/r", base_ref="main", state="open", changed_files=2,
+    )
+    outcome = run_review(info, _two_file_diffs(), cfg, str(tmp_path))
+    assert outcome.notes == []
+
+
 # --- retry on dropped protocol ---------------------------------------------
 
 def _staged_server(responses):

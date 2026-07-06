@@ -55,6 +55,22 @@ _SEV_STYLE = {
     "nit": "dim",
 }
 
+# How much of each captured event we keep. The detail view scrolls, so these
+# only exist to stop a pathological model response from ballooning memory —
+# they are deliberately generous so tool calls and reasoning read in full.
+_MAX_TEXT = 8000     # per action thought / observation / assistant message
+_MAX_PROMPT = 24000  # the opening task message carries the whole diff slice
+
+# Rendering caps for the transcript (kept navigable without hiding real content).
+_MAX_BODY_LINES = 80     # max lines shown for one reasoning/observation block
+_MAX_DIFF_LINES = 60     # max diff lines echoed in the prompt block (full diff is in the PR)
+_MAX_FINDINGS_SHOWN = 20  # max findings listed under a single report() call
+
+# Claude-Code transcript glyphs: ⏺ opens a turn (message / tool call),
+# ⎿ hangs a result or finding beneath it.
+_TURN = "⏺"
+_BRANCH = "⎿"
+
 
 def _fmt_elapsed(seconds: float | None) -> str:
     """Format a monotonic-clock duration as ``M:SS`` (``H:MM:SS`` past an hour)."""
@@ -215,10 +231,14 @@ def live(board: StatusBoard) -> Live:
 def extract_step_record(event) -> StepRecord | None:
     """Turn an OpenHands event into a StepRecord, or None if not worth showing.
 
-    Only ActionEvent (tool calls), ObservationEvent (tool results), and
-    assistant-role MessageEvent (prose the model wrote without calling a tool)
-    are recorded. Everything else — user/system messages, state updates, token
-    events, streaming deltas — is discarded.
+    Recorded, in the order a subagent produces them:
+      * the opening user MessageEvent — the task prompt + diff ("prompt");
+      * ActionEvent — tool calls, with the model's reasoning and raw arguments;
+      * ObservationBaseEvent — tool results ("observation") or errors ("error");
+      * assistant-role MessageEvent — prose the model wrote without a tool call.
+    System messages, state updates, token events, and streaming deltas are
+    discarded. Content is captured generously (the detail view scrolls) so tool
+    calls and prompts read in full, with only a pathological upper bound applied.
     """
     try:
         from openhands.sdk.event import ActionEvent, MessageEvent, ObservationBaseEvent  # type: ignore
@@ -238,12 +258,12 @@ def extract_step_record(event) -> StepRecord | None:
                         detail = json.dumps(raw, indent=2)
                 except Exception:
                     pass
-            return StepRecord("action", tool, thought[:600], detail=detail)
+            return StepRecord("action", tool, thought[:_MAX_TEXT], detail=detail)
 
         if isinstance(event, ObservationBaseEvent):
             tool = event.tool_name or "tool"
             if hasattr(event, "error"):
-                return StepRecord("error", tool, str(event.error)[:400])
+                return StepRecord("error", tool, str(event.error)[:_MAX_TEXT])
             if hasattr(event, "observation"):
                 try:
                     texts = [
@@ -251,7 +271,7 @@ def extract_step_record(event) -> StepRecord | None:
                         for c in event.observation.to_llm_content
                         if hasattr(c, "text") and c.text
                     ]
-                    content = " ".join(texts)[:400]
+                    content = " ".join(texts)[:_MAX_TEXT]
                 except Exception:
                     content = ""
                 return StepRecord("observation", tool, content)
@@ -259,17 +279,20 @@ def extract_step_record(event) -> StepRecord | None:
 
         if isinstance(event, MessageEvent):
             role = getattr(event.llm_message, "role", "")
-            if role != "assistant":
-                return None  # skip user/system messages (task prompt, diff, etc.)
             texts = [
                 c.text
                 for c in (event.llm_message.content or [])
                 if hasattr(c, "text") and c.text
             ]
-            content = " ".join(texts)[:500]
-            if not content.strip():
-                return None  # skip empty assistant messages
-            return StepRecord("message", "thinking", content)
+            content = "\n".join(texts).strip()
+            if not content:
+                return None  # skip empty messages
+            if role == "user":
+                # The opening task message (focus + diff) or a mid-run nudge.
+                return StepRecord("prompt", "task", content[:_MAX_PROMPT])
+            if role == "assistant":
+                return StepRecord("message", "thinking", content[:_MAX_TEXT])
+            return None  # system messages, etc.
 
     except Exception:
         pass
@@ -599,8 +622,8 @@ class DetailScreen(Screen):
             log.clear()
             self._shown = 0
             self._summary_written = False
-        for step in steps[self._shown:]:
-            _write_step(log, step)
+        for i, step in enumerate(steps[self._shown:]):
+            _write_step(log, step, first=(self._shown == 0 and i == 0))
         self._shown = len(steps)
 
     def _maybe_write_summary(self) -> None:
@@ -612,6 +635,7 @@ class DetailScreen(Screen):
             return
         log: RichLog = self.query_one("#steplog")  # type: ignore
         icon, label, style = _STATE_LABEL.get(row.state, ("·", row.state, "white"))
+        log.write(Text(""))
         log.write(Text("  " + "─" * 60, style="grey37"))
         summ = Text("  ")
         summ.append(f"{icon} {label}", style=style)
@@ -636,97 +660,190 @@ class DetailScreen(Screen):
         self.app.rerun_task(self._task_id)  # type: ignore[attr-defined]
 
 
-def _oneline(text: str) -> str:
-    """Collapse whitespace so an observation stays on a single tidy line."""
-    return " ".join(text.split())
+def _write_step(log: RichLog, step: StepRecord, *, first: bool = False) -> None:
+    """Render one subagent turn, Claude-Code style.
 
+    A turn that opens a new thought — the task prompt, the model's reasoning, or
+    a tool call — is led by ``⏺`` and preceded by a blank line. Its results and
+    errors hang directly beneath with a ``⎿`` branch and no blank line, so a
+    call and its output read as one connected unit.
+    """
+    if step.kind in ("prompt", "message", "action") and not first:
+        log.write(Text(""))
 
-def _write_step(log: RichLog, step: StepRecord) -> None:
-    """Render one agent turn as a transcript entry."""
-    if step.kind == "action":
-        if step.content.strip():
-            _write_thought(log, step.content)
-        arg_text, detail_lines = _format_tool_call(step.label, step.detail)
-        header = Text("     ⌐  ", style="cyan")
-        header.append(step.label, style="bold")
-        if arg_text:
-            header.append("  ")
-            header.append(arg_text, style="dim")
-        log.write(header)
-        for line in detail_lines:
-            log.write(line)
-
-    elif step.kind == "observation":
-        text = _oneline(step.content)
-        if text:
-            log.write(Text.assemble(("        ✓  ", "green"), (text[:200], "dim")))
-
+    if step.kind == "prompt":
+        _write_prompt(log, step.content)
     elif step.kind == "message":
-        if step.content.strip():
-            _write_thought(log, step.content)
-
+        _write_bullet(log, step.content, dot_style="bold white", text_style="white")
+    elif step.kind == "action":
+        _write_action(log, step.label, step.detail)
+    elif step.kind == "observation":
+        _write_result(log, step.content)
     elif step.kind == "error":
-        log.write(Text.assemble(("     ✗  ", "bold red"), (step.content[:300], "red")))
-
-    log.write(Text(""))  # blank line between turns
+        _write_error(log, step.content)
 
 
-def _write_thought(log: RichLog, text: str) -> None:
-    """Write agent reasoning as a ● bullet with indented continuation lines."""
+def _branch(text: str, style: str = "dim", *, branch_style: str = "grey37") -> Text:
+    """One ``⎿ …`` result line, hung two columns under the ⏺ it belongs to."""
+    return Text.assemble((f"  {_BRANCH} ", branch_style), (text, style))
+
+
+def _write_bullet(log: RichLog, text: str, *, dot_style: str, text_style: str) -> None:
+    """A ``⏺``-led block: first line beside the dot, the rest aligned under it."""
     lines = text.strip().splitlines()
     if not lines:
         return
-    log.write(Text.assemble(("  ●  ", "bold white"), (lines[0][:200], "white")))
-    for line in lines[1:25]:
-        if line.strip():
-            log.write(Text(f"     {line[:200]}", style="white"))
-    if len(lines) > 25:
-        log.write(Text(f"     … (+{len(lines) - 25} lines)", style="dim"))
+    log.write(Text.assemble((f"{_TURN} ", dot_style), (lines[0], text_style)))
+    for ln in lines[1:_MAX_BODY_LINES]:
+        log.write(Text("  " + ln, style=text_style))
+    if len(lines) > _MAX_BODY_LINES:
+        log.write(Text(f"  … +{len(lines) - _MAX_BODY_LINES} more lines", style="dim"))
+
+
+def _write_action(log: RichLog, label: str, detail: str) -> None:
+    """A tool call: ``⏺ tool(summary)`` with the full arguments as ⎿ children."""
+    summary, children = _format_tool_call(label, detail)
+    head = Text.assemble((f"{_TURN} ", "bold cyan"), (label, "bold"))
+    if summary:
+        head.append("(", style="dim")
+        head.append(summary, style="cyan")
+        head.append(")", style="dim")
+    log.write(head)
+    for child in children:
+        log.write(child)
+
+
+def _write_result(log: RichLog, content: str) -> None:
+    """A tool result, hung under its call as ``⎿ …``."""
+    lines = [ln for ln in content.strip().splitlines() if ln.strip()]
+    if not lines:
+        return
+    log.write(_branch(lines[0], "dim"))
+    for ln in lines[1:_MAX_BODY_LINES]:
+        log.write(Text("     " + ln, style="dim"))
+    if len(lines) > _MAX_BODY_LINES:
+        log.write(Text(f"     … +{len(lines) - _MAX_BODY_LINES} more lines", style="dim"))
+
+
+def _write_error(log: RichLog, content: str) -> None:
+    """A tool error, hung under its call as a red ``⎿ …``."""
+    lines = content.strip().splitlines() or [content.strip()]
+    log.write(Text.assemble((f"  {_BRANCH} ", "red"), (lines[0], "red")))
+    for ln in lines[1:_MAX_BODY_LINES]:
+        log.write(Text("     " + ln, style="red"))
+
+
+def _write_prompt(log: RichLog, text: str) -> None:
+    """Render the opening task message like a Claude-Code user turn: the
+    instructions with a ``>`` gutter, then the diff (or change manifest) as a
+    syntax-highlighted, scrollable block."""
+    head, payload, lang, kind = text, "", "text", ""
+    for marker, mlang, mkind in (
+        ("=== DIFF ===", "diff", "diff"),
+        ("=== CHANGE MANIFEST ===", "text", "change manifest"),
+    ):
+        before, sep, after = text.partition(marker)
+        if sep:
+            head, payload, lang, kind = before, after, mlang, mkind
+            break
+
+    head_lines = head.strip().splitlines()
+    if head_lines:
+        log.write(Text.assemble(("> ", "bold cyan"), (head_lines[0], "bold")))
+        for ln in head_lines[1:]:
+            log.write(Text("  " + ln, style="dim") if ln.strip() else Text(""))
+
+    payload = payload.strip()
+    if not payload:
+        return
+    plines = payload.splitlines()
+    shown = "\n".join(plines[:_MAX_DIFF_LINES])
+    log.write(Text(""))
+    log.write(Text(f"  {kind}", style="dim"))
+    try:
+        from rich.syntax import Syntax
+
+        log.write(
+            Syntax(shown, lang, theme="ansi_dark", background_color="default", word_wrap=True)
+        )
+    except Exception:
+        for ln in plines[:_MAX_DIFF_LINES]:
+            log.write(Text("  " + ln, style="dim"))
+    if len(plines) > _MAX_DIFF_LINES:
+        log.write(Text(f"  … +{len(plines) - _MAX_DIFF_LINES} more lines", style="dim"))
 
 
 def _format_tool_call(label: str, detail: str) -> tuple[str, list[Text]]:
-    """Return (inline_args, detail_lines) for a tool call display.
+    """Return ``(header_summary, child_lines)`` for a tool call.
 
-    ``inline_args`` renders dim after the bold tool name; ``detail_lines`` are
-    pre-indented rich Text rows (used for the ``report`` finding list).
+    ``header_summary`` goes in the ``tool(…)`` parens; ``child_lines`` are the
+    fully-rendered ``⎿`` rows shown beneath it — the report finding list, or the
+    complete argument JSON for any other tool.
     """
-    if not detail.strip() or label in ("finish",):
+    if not detail.strip() or label == "finish":
         return "", []
     try:
         data = json.loads(detail)
-
-        if label == "report" and "findings" in data:
-            findings = data["findings"] or []
-            if isinstance(findings, dict):
-                findings = [findings]
-            n = len(findings)
-            if n == 0:
-                return "no findings", []
-            noun = "finding" if n == 1 else "findings"
-            lines: list[Text] = []
-            for f in findings[:8]:
-                path = f.get("path", "?")
-                line_no = f.get("line", "?")
-                sev = (f.get("severity") or "").lower()
-                title = (f.get("title") or f.get("body", "")).strip()[:60]
-                row = Text("        ")
-                row.append(f"{path}:{line_no}", style="cyan")
-                row.append("   ")
-                if sev:
-                    row.append(f"{sev:<8} ", style=_SEV_STYLE.get(sev, "dim"))
-                row.append(title, style="white")
-                lines.append(row)
-            if n > 8:
-                lines.append(Text(f"        … +{n - 8} more", style="dim"))
-            return f"{n} {noun}", lines
-
-        # Generic: show first few key: value pairs inline.
-        keys = [k for k in data if data[k] not in (None, [], {})][:3]
-        args = ", ".join(f"{k}: {json.dumps(data[k])[:40]}" for k in keys)
-        return args, []
-
     except Exception:
-        return "…", []
+        return "", []
+
+    if label == "report" and "findings" in data:
+        findings = data["findings"] or []
+        if isinstance(findings, dict):
+            findings = [findings]
+        n = len(findings)
+        if n == 0:
+            return "no findings", []
+        lines: list[Text] = []
+        for f in findings[:_MAX_FINDINGS_SHOWN]:
+            if isinstance(f, dict):
+                lines.extend(_finding_lines(f))
+        if n > _MAX_FINDINGS_SHOWN:
+            lines.append(_branch(f"+{n - _MAX_FINDINGS_SHOWN} more findings", "dim"))
+        noun = "finding" if n == 1 else "findings"
+        return f"{n} {noun}", lines
+
+    # Any other tool (e.g. a shell command): surface the most useful argument in
+    # the header and echo the full argument set as ⎿ children.
+    primary = ""
+    for key in ("command", "path", "file", "query", "content"):
+        val = data.get(key)
+        if isinstance(val, str) and val.strip():
+            primary = _oneline(val)[:80]
+            break
+    children = [_branch(ln, "dim") for ln in json.dumps(data, indent=2).splitlines()[:_MAX_BODY_LINES]]
+    return primary, children
+
+
+def _finding_lines(f: dict) -> list[Text]:
+    """One finding rendered as ``⎿ path:line  severity  category`` plus an
+    indented title and body — the full finding, the way it will be posted."""
+    path = f.get("path", "?")
+    line_no = f.get("line", "?")
+    sev = (f.get("severity") or "").strip().lower()
+    cat = (f.get("category") or "").strip()
+    title = (f.get("title") or "").strip()
+    body = str(f.get("body") or f.get("message") or f.get("description") or "").strip()
+
+    head = Text.assemble((f"  {_BRANCH} ", "grey37"))
+    head.append(f"{path}:{line_no}", style="cyan")
+    if sev:
+        head.append("  ")
+        head.append(sev, style=_SEV_STYLE.get(sev, "dim"))
+    if cat:
+        head.append("  ")
+        head.append(cat, style="dim")
+    out = [head]
+    if title:
+        out.append(Text("     " + title, style="white"))
+    for ln in body.splitlines()[:_MAX_BODY_LINES]:
+        out.append(Text("     " + ln, style="dim"))
+    return out
+
+
+def _oneline(text: str) -> str:
+    """Collapse whitespace so a value stays on a single tidy line."""
+    return " ".join(text.split())
 
 
 # ── Main app ───────────────────────────────────────────────────────────────────

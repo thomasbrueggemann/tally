@@ -25,7 +25,7 @@ warnings.filterwarnings("ignore")
 from rich.text import Text
 
 from . import github
-from .findings import SEVERITIES, Finding
+from .findings import SEVERITIES, Finding, Note
 from .interactive import is_interactive, setup_llm_interactively
 from .llmconfig import LLMConfig
 from .orchestrator import ReviewConfig, cleanup_workspace, run_review_with_tui as run_review
@@ -54,6 +54,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument("--max-comments", type=int, default=50, help="Cap on inline comments posted (default 50)")
     p.add_argument("--min-severity", choices=SEVERITIES, help="Drop findings weaker than this (e.g. 'medium' to cut nits)")
     p.add_argument("--no-integration", action="store_true", help="Skip the cross-file integration pass (checks that changes across files fit together)")
+    p.add_argument("--altitude", action="store_true", help="Add an altitude pass: one subagent judges whether the change's overall structure/design makes sense (off by default). Its notes go in the review summary, not as inline comments")
     p.add_argument("--no-combined", dest="combined", action="store_false", help="Run one subagent per dimension per file chunk instead of folding all dimensions into a single subagent (more LLM calls). Combined mode is the default")
     p.add_argument("--no-native-tools", action="store_true", help="Use prompt-based tool calling (for models without native tool support)")
     p.add_argument("--no-clone", action="store_true", help="Do not clone the branch; review from the diff only")
@@ -101,6 +102,20 @@ def _print_findings(findings: list[Finding]) -> None:
         if f.title:
             console.print(Text(f"  {f.title}", style="bold"))
         console.print(Text(f"  {f.body.strip()}", style="white"))
+
+
+def _print_notes(notes: list[Note]) -> None:
+    """Altitude notes never become inline comments, so echo them to the console
+    (they're also included in the posted review's summary body)."""
+    if not notes:
+        return
+    from .findings import _SEV_RANK
+
+    console.print("\n[bold]🛰️  Structure & design[/] — whole-PR notes:")
+    for n in sorted(notes, key=lambda x: _SEV_RANK.get(x.normalized_severity(), 9)):
+        sev = n.normalized_severity().upper()
+        console.print(Text(f"\n  [{sev}] ", style="magenta") + Text(n.title or "(untitled)", style="bold"))
+        console.print(Text(f"  {n.body.strip()}", style="white"))
 
 
 def _quiet_logging() -> None:
@@ -184,6 +199,7 @@ def main(argv: list[str] | None = None) -> int:
         use_terminal=cloned and args.explore,
         dry_run=args.dry_run,
         integration=not args.no_integration,
+        altitude=args.altitude,
         retries=args.retries,
         review_docs=args.include_docs,
         combined=args.combined,
@@ -193,7 +209,8 @@ def main(argv: list[str] | None = None) -> int:
     console.print(
         f"[bold]Reviewing[/] with [cyan]{llm.normalized_model()}[/] at "
         f"[cyan]{llm.base_url}[/] · {mode}"
-        f"{' + integration' if cfg.integration else ''} · "
+        f"{' + integration' if cfg.integration else ''}"
+        f"{' + altitude' if cfg.altitude else ''} · "
         f"{'explore on' if cfg.use_terminal else 'diff-only'}\n"
     )
 
@@ -223,12 +240,14 @@ def main(argv: list[str] | None = None) -> int:
         f"posting up to {cfg.max_comments}.{suffix}"
     )
 
+    _print_notes(outcome.notes)
+
     if args.dry_run:
         console.print("\n[bold yellow]DRY RUN[/] — would post these inline comments:")
         _print_findings(outcome.posted)
     elif outcome.review_url:
         console.print(f"\n[green]✓ Posted review:[/] {outcome.review_url}")
-    elif outcome.posted:
+    elif outcome.posted or outcome.notes:
         console.print("\n[yellow]Findings ready but review was not posted (see errors above).[/]")
     else:
         console.print("\n[green]✓ No issues to post. Clean PR![/]")

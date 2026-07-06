@@ -35,6 +35,56 @@ class Finding:
         return (self.path, self.line, self.side)
 
 
+@dataclass
+class Note:
+    """A whole-PR observation with no single line to anchor to.
+
+    The altitude/structure pass judges the shape of the change as a whole
+    ("this PR does two unrelated things", "this abstraction duplicates X"), which
+    rarely maps to one diff line. Notes render into the review *summary body*, not
+    as inline comments, so they skip the line-anchoring pipeline entirely.
+    """
+
+    title: str
+    body: str
+    severity: str = "medium"
+
+    def normalized_severity(self) -> str:
+        s = (self.severity or "medium").strip().lower()
+        return s if s in _SEV_RANK else "medium"
+
+
+def coerce_notes(raw: list[dict]) -> list[Note]:
+    """Turn the altitude subagent's loosely-typed tool output into Notes.
+
+    Like ``coerce_findings`` but line/path-free: a note needs only a body. We
+    still tolerate the many keys a small model reaches for, and ignore any
+    ``path``/``line`` it volunteers (altitude findings are not line-anchored).
+    """
+    notes: list[Note] = []
+    for item in raw or []:
+        if not isinstance(item, dict):
+            continue
+        body = (
+            item.get("body")
+            or item.get("comment")
+            or item.get("message")
+            or item.get("description")
+            or item.get("detail")
+            or ""
+        )
+        if not str(body).strip():
+            continue
+        notes.append(
+            Note(
+                title=str(item.get("title", "")).strip(),
+                body=str(body).strip(),
+                severity=str(item.get("severity", "medium")),
+            )
+        )
+    return notes
+
+
 def filter_min_severity(findings: list[Finding], min_severity: str | None) -> list[Finding]:
     """Drop findings weaker than ``min_severity`` (small models over-report nits)."""
     if not min_severity:

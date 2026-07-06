@@ -164,6 +164,9 @@ class SubagentResult:
     steps: int = 0
     reported: bool = False  # the model actually called the report tool
     recovered: bool = False  # findings were salvaged from prose, not a tool call
+    raw_items: list[dict] = field(default_factory=list)  # tool output before coercion
+    # ^ lets a caller re-coerce differently (the altitude pass turns these into
+    #   line-free Notes instead of line-anchored Findings).
 
 
 def run_subagent(
@@ -176,6 +179,7 @@ def run_subagent(
     use_terminal: bool = False,
     max_iterations: int = 8,
     allow_recovery: bool = True,
+    force_report_tool: bool = True,
     on_step=None,
     task_message=None,
     temperature: float | None = None,
@@ -184,8 +188,14 @@ def run_subagent(
 
     Control mechanisms for small/local models:
       * minimal toolset (report + finish only — no `think`) to limit wandering;
+      * ``tool_choice`` forcing (``force_report_tool``): bind the model to the
+        `report` tool at the provider level until it has actually reported, so it
+        cannot answer in prose — prompting alone doesn't hold weak models;
       * a single firm nudge if the model never calls the tool;
       * prose salvage as a last resort so dropped-protocol answers aren't lost.
+
+    The last three are layered fallbacks: forcing handles servers that honor
+    ``tool_choice``; the nudge + salvage cover servers that ignore it.
 
     ``task_message`` lets a caller supply the opening user message instead of the
     default per-diff one — it's a callable ``(report_tool_name) -> str`` (used by
@@ -210,8 +220,20 @@ def run_subagent(
         if on_step is not None:
             on_step(event, steps["n"])
 
+    def _force_report():
+        # Consulted before every completion: force the `report` tool until it has
+        # been called, then release to the provider default so the model can call
+        # `finish` and end the run cleanly.
+        if sink.called:
+            return None
+        return {"type": "function", "function": {"name": report_tool_name()}}
+
     try:
-        llm = llm_config.build(usage_id=f"{dimension.key}:{uid}", temperature=temperature)
+        llm = llm_config.build(
+            usage_id=f"{dimension.key}:{uid}",
+            temperature=temperature,
+            tool_choice=_force_report if force_report_tool else None,
+        )
         agent = Agent(
             llm=llm,
             tools=tools,
@@ -255,7 +277,8 @@ def run_subagent(
             pass
         findings = coerce_findings(dimension.key, sink.items, default_path)
         return SubagentResult(
-            findings=findings, steps=steps["n"], reported=sink.called, recovered=recovered
+            findings=findings, steps=steps["n"], reported=sink.called,
+            recovered=recovered, raw_items=list(sink.items),
         )
     except Exception as e:  # local server down, timeout, protocol error, …
         return SubagentResult(
@@ -263,4 +286,5 @@ def run_subagent(
             error=f"{type(e).__name__}: {e}",
             steps=steps["n"],
             reported=sink.called,
+            raw_items=list(sink.items),
         )

@@ -8,11 +8,40 @@ OpenAI client, so pointing ``base_url`` at the local server is all it takes.
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from dataclasses import dataclass
 
-from pydantic import SecretStr
+from pydantic import PrivateAttr, SecretStr
 
 from openhands.sdk import LLM
+
+
+class _ForcingLLM(LLM):
+    """An ``LLM`` that injects a per-call ``tool_choice`` so a small local model
+    cannot slip out of the agentic protocol by answering in prose.
+
+    The OpenHands agent step calls ``completion`` without a ``tool_choice``, so
+    the provider defaults to ``"auto"`` and a weak model is free to reply in text.
+    ``_tool_choice`` is consulted before every completion and returns the choice
+    to force (e.g. ``{"type": "function", "function": {"name": "report"}}``) or
+    ``None`` to leave the provider default in place. Only native tool calling
+    honors this — the SDK strips ``tool_choice`` for prompt-mocked FC — so we skip
+    injection when ``native_tool_calling`` is off.
+    """
+
+    _tool_choice: Callable[[], object | None] | None = PrivateAttr(default=None)
+
+    def completion(self, messages, tools=None, **kwargs):  # type: ignore[override]
+        if (
+            self._tool_choice is not None
+            and tools
+            and self.native_tool_calling
+            and "tool_choice" not in kwargs
+        ):
+            choice = self._tool_choice()
+            if choice is not None:
+                kwargs["tool_choice"] = choice
+        return super().completion(messages, tools=tools, **kwargs)
 
 # litellm provider prefixes we leave untouched; anything else is treated as a
 # local model name served over the OpenAI-compatible protocol.
@@ -79,6 +108,15 @@ class LLMConfig:
             return self.model
         return f"openai/{self.model}"
 
+    def display_model(self) -> str:
+        """The model name as configured, for human-facing output.
+
+        Unlike :meth:`normalized_model`, this never adds an ``openai/`` routing
+        prefix — a local model like ``Qwen3.6-27B-MLX-4bit-MTP`` isn't served by
+        OpenAI, so labelling it that way in the PR comment is misleading.
+        """
+        return self.model
+
     def preflight(self, timeout: float = 20.0) -> tuple[bool, str]:
         """Validate the endpoint *and* auth/model before fanning out to N agents.
 
@@ -139,8 +177,22 @@ class LLMConfig:
         ids = [m.get("id") for m in items if isinstance(m, dict) and m.get("id")]
         return sorted(str(i) for i in ids)
 
-    def build(self, usage_id: str, temperature: float | None = None) -> LLM:
-        return LLM(
+    def build(
+        self,
+        usage_id: str,
+        temperature: float | None = None,
+        tool_choice: Callable[[], object | None] | None = None,
+    ) -> LLM:
+        """Construct the per-subagent LLM.
+
+        ``tool_choice`` is an optional zero-arg callable consulted before every
+        completion; when supplied (and native tool calling is on) it forces the
+        model to call a specific tool instead of answering in prose. Servers that
+        don't implement ``tool_choice`` simply ignore it (``drop_params`` guards
+        against a hard error), so the subagent's nudge/salvage fallback still
+        applies — this is a strict tightening, never a new failure mode.
+        """
+        params = dict(
             usage_id=usage_id,
             model=self.normalized_model(),
             base_url=self.base_url,
@@ -158,3 +210,8 @@ class LLMConfig:
             reasoning_effort="none",
             caching_prompt=False,
         )
+        if tool_choice is None or not self.native_tool_calling:
+            return LLM(**params)
+        llm = _ForcingLLM(**params)
+        llm._tool_choice = tool_choice
+        return llm
